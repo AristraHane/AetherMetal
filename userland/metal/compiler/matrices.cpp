@@ -79,6 +79,13 @@ struct Matrix {
         auto wide = [&](unsigned i) { return convertFloat(b, c.def(i), number(c.operand(i)), type); };
         if (type->isBFloatTy()) c.refuse("is not supported for bfloat");
         nir_def *x = wide(0), *y = wide(1), *sum = wide(2), *pairs[4];
+        // Pair shuffles exchange only columns of the same row. In half precision,
+        // put the two columns in use order once and exchange the whole 32-bit word.
+        const bool packed = x->bit_size == 16;
+        if (packed) {
+            auto *reverse = nir_vec2(b, nir_channel(b, x, 1), nir_channel(b, x, 0));
+            x = nir_pack_32_2x16(b, nir_bcsel(b, nir_test_mask(b, row, 1), reverse, x));
+        }
         for (unsigned i = 0; i < 4; ++i) pairs[i] = i ? nir_shuffle_xor(b, x, nir_imm_int(b, laneOfPair(i))) : x;        // the columns of pair ^ i
         nir_def *from = nir_ixor(b, pair, nir_ushr_imm(b, row, 1));
         for (unsigned bit = 1; bit < 4; bit <<= 1) {
@@ -86,9 +93,12 @@ struct Matrix {
             std::copy(pairs, pairs + 4, was);
             for (unsigned i = 0; i < 4; ++i) pairs[i] = nir_bcsel(b, swapped, was[i ^ bit], was[i]);
         }
-        nir_def *odd = nir_test_mask(b, row, 1);
+        if (packed)
+            for (auto &item : pairs) item = nir_unpack_32_2x16(b, item);
+        nir_def *odd = packed ? nullptr : nir_test_mask(b, row, 1);
         for (unsigned j = 0; j < 8; ++j) {
-            nir_def *factor = nir_bcsel(b, odd, nir_channel(b, pairs[j >> 1], ~j & 1), nir_channel(b, pairs[j >> 1], j & 1));
+            nir_def *factor = packed ? nir_channel(b, pairs[j >> 1], j & 1) :
+                              nir_bcsel(b, odd, nir_channel(b, pairs[j >> 1], ~j & 1), nir_channel(b, pairs[j >> 1], j & 1));
             nir_def *other = j ? nir_shuffle_xor(b, y, nir_imm_int(b, laneOfRow(j))) : y;
             sum = nir_fadd(b, nir_fmul(b, nir_replicate(b, factor, 2), other), sum);
         }

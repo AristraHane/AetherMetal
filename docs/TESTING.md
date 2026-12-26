@@ -171,6 +171,61 @@ stage 9 the number of failed cases. All 12 cases passed on the Mac reference dev
 system driver stopped at case 4 when compiling a 2D SIMD-group copy. This test covers matrix
 multiplication only.
 
+### FP16 matrix timing
+
+For 8×8 SIMD-group multiply-accumulate with a half-precision result, the compiler puts each pair
+of adjacent left-hand elements in consumption order and exchanges them as a single 32-bit word.
+The elements stay in the same row. The multiplication and accumulation order is unchanged.
+FP32 accumulation keeps the existing path, including when the inputs are FP16.
+
+On a Mac with the `host` and `lab` targets built, replay the generated NIR without a GPU.
+
+```bash
+JOBS=1 python3 -B tests/metal/compiler/run_fp16_matrix.py
+```
+
+Four transpose combinations and physical wave sizes of 32, 64 and 128 exercise all 65,536
+binary16 encodings in each input, including signed zeros, subnormals, infinities and NaN payloads.
+The replay checks 6,488,064 pairs of multiply operands bit for bit, the accumulation chain and
+811,008 output stores. Extra small-integer cases check the results against an integer reference.
+The replay covers operand routing before hardware scheduling. It makes no assumptions about
+NaN payloads after arithmetic on the GPU.
+
+For a hardware reference, build and run the five synthetic kernels on a Mac with Metal.
+
+```bash
+mkdir -p build
+xcrun --sdk macosx metal -std=metal3.1 -target air64-apple-macos14.0 \
+    tests/metal/fp16_matrix.metal -o build/fp16_matrix.metallib
+xcrun --sdk macosx clang -O2 -fobjc-arc -fblocks tests/metal/fp16_matrix.m \
+    -framework Foundation -framework Metal -o build/fp16_matrix
+build/fp16_matrix build/fp16_matrix.metallib
+```
+
+The output is `TILE case stage value`. Stage 1 counts valid GPU timestamps. Stages 2–5 give CPU
+p50, CPU p95, GPU p50 and GPU p95 in nanoseconds. GPU percentiles require all 24 timestamps.
+Stage 8 signals an error. The last line of a successful run is `TILE 0 9 0`.
+On iOS, build the same shader with `--sdk iphoneos` and `-target air64-apple-ios17.0`.
+Call `runMatrixTiming` on a worker thread with the device, library URL and result block.
+
+One Adreno 840 ran six warm rounds per compiler in order B A A B, A B B A, B A A B. A used
+the original compiler and B packed the FP16 pairs. Each case used four warmups and 24 timed
+dispatches of 1,024 groups of 32 threads. Each group accumulated 64 steps over its output
+tiles. Every dispatch passed a byte comparison against the CPU reference. The table reports
+medians of per-round percentiles in microseconds and changes relative to A.
+
+| Output tiles and precision | GPU p50 A | GPU p50 B | GPU p50 change | GPU p95 change | CPU p50 change | CPU p95 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1×1 FP16 | 415.42 | 414.95 | −0.11% | −0.10% | +0.09% | +2.49% |
+| 2×2 FP16 | 850.44 | 837.84 | −1.48% | −1.46% | −0.02% | 0.00% |
+| 2×4 FP16 | 1,443.23 | 1,379.79 | −4.40% | −4.43% | −0.18% | +0.32% |
+| 2×2 FP32 | 1,641.62 | 1,641.61 | 0.00% | −0.01% | −0.10% | +1.18% |
+| 2×2 FP16 input, FP32 accumulation | 1,448.07 | 1,448.00 | −0.01% | −0.01% | −0.19% | −0.09% |
+
+CPU time includes encoding, submission and waiting for the completion handler. The largest
+GPU saving was about 63 µs per dispatch. The corresponding median CPU round trip fell by
+about 3 µs. These measurements cover only these matrix kernels on one device.
+
 ## Tests without a GPU
 
 ```bash

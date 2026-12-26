@@ -43,6 +43,7 @@ Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on 
 - The [interface inventory](docs/TESTING.md#metal-4-interface-inventory) found 239 implementations and 39 inherited methods across 15 classes. It includes private selectors and does not measure full conformance.
 - **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)
 - The whole system runs on the driver: home screen, Control Center, Camera, Photos, Maps, Safari, video.
+- Packing [FP16 matrix pairs](docs/TESTING.md#fp16-matrix-timing) reduced median GPU time by 0.11%, 1.48% and 4.40% for 1×1, 2×2 and 2×4 grids of 8×8 output tiles over six warm runs per compiler. Median CPU round trips changed by less than 0.2%.
 - Single precision reaches 1,074 GFLOPS, half precision 3,513; 1,775 M triangles/s; 42.9 Gpixel/s of fill, blended or not.
 
 ### Known limits
