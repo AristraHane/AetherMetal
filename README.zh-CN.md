@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # AetherMetal
 
-**高通 Adreno GPU 在 iOS 上的原生 Metal 驱动，基于 Mesa Turnip。支持 Metal 3，GPU 家族到 Apple7，带光线追踪、网格着色器和 Tile 着色器。**
+**高通 Adreno GPU 在 iOS 上的原生 Metal 驱动，基于 Mesa Turnip。支持 Metal 3 和部分 Metal 4 接口，GPU 家族到 Apple7，带光线追踪、网格着色器和 Tile 着色器。**
 
 [English](README.md) · [功能](docs/FEATURES.md) · [构建](docs/BUILDING.md) · [测试](docs/TESTING.md) · [移植](docs/PORTING.md) · [上游设计文档](docs/upstream/METAL.md)
 
@@ -21,7 +21,8 @@
 | --- | --- | --- |
 | 系统 | macOS 27 | iOS 27（arm64e） |
 | GPU | Adreno 830（骁龙 8 至尊版） | Adreno 840（第五代骁龙 8 至尊版，SM8850） |
-| GPU 家族 | Apple 1–3、Mac 1–2、Common 1–3 | **Apple 1–7、Mac 1–2、Common 1–3、Metal 3** |
+| GPU 家族 | Apple 1–3、Mac 1–2、Common 1–3 | **Apple 1–7、Mac 1–2、Common 1–3、Metal 3 和 Metal 4** |
+| Metal 4 接口 | 无 | 命令队列、参数表、计算与渲染通道、编译器、时间戳和可指定堆偏移的稀疏资源 |
 | 光线追踪 | 无 | 加速结构、相交函数、ray query、包围盒、更新、压缩 |
 | 网格着色器 | 无 | object 与 mesh 函数、间接绘制 |
 | Tile 着色器、imageblock、光栅顺序组 | 仅可编程混合 | 支持 |
@@ -37,14 +38,15 @@
 
 以下结果只来自一台设备：小米 17 Pro（SM8850，Adreno 840），iOS 27.2.1，自行编译的 XNU 内核。
 
-- **105 项图形测试通过 102 项，0 项失败**。另外 3 项不支持，并会如实报告：8× MSAA 和两项 Metal 4。测试程序在 [`tests/app`](tests/app)，同一套测试也能在苹果自己的驱动上跑，正确答案由此而来。
+- [测试应用](tests/app)内嵌驱动运行，**115 项图形测试通过 114 项，0 项失败**，仅 8× MSAA 不支持。
+- [12 项 Metal 4 测试](docs/TESTING.md#metal-4)全部通过，包括 iOS 上通过 `CAMetalLayer` 显示画面。结果仅覆盖这台设备和部分接口。
 - **OpenGL ES 测试 70 项全部通过**（那个测试程序还没有放进本仓库）。
 - 整个系统都跑在这个驱动上：桌面、控制中心、相机、照片、地图、Safari、视频。
 - 单精度 1,074 GFLOPS，半精度 3,513 GFLOPS；三角形 17.75 亿/秒；填充 429 亿像素/秒，开不开混合都一样。
 
 目前**做不到**的：
 
-- **还没有 Metal 4**，相关查询回答“否”，正在做。
+- **Metal 4 支持有限**。驱动已声明该 GPU 家族，仍[不支持](docs/FEATURES.md#metal-4)机器学习管线、张量操作和 Metal 4 归档等接口。
 - **没有 Apple8 及以上**。这些家族要求有损纹理压缩，这颗 GPU 没有。
 - **只在一台设备、一个系统版本上验证过**。上游支持的 Adreno 830 没有用这些改动测试过。
 - 提交一个任务并等待完成要 0.19～0.25 毫秒，偏慢。

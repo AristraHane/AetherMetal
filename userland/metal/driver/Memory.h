@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
     bool _givenUp;                                     // made purgeable, and there was no memory to undo that with
     IOSurfaceRef _Nullable _surface;                   // whose memory this is, and other processes' too
 }
+- (instancetype)initWithDevice:(AdrenoDevice *)device tracked:(bool)tracked;
 + (nullable instancetype)allocate:(NSUInteger)bytes
                         alignment:(NSUInteger)alignment
                           options:(MTLResourceOptions)options

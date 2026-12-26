@@ -40,6 +40,7 @@ static std::atomic<bool> sampled;                      // someone made a sample 
     _device = device;
     _label = [descriptor.label copy];
     _count = descriptor.sampleCount;
+    _invalid = MTLCounterErrorValue;
     if (![(id)descriptor.counterSet isKindOfClass:AdrenoCounterSet.class] || !_count || _count > 1 << 16)
         return fail(MTLCounterSampleBufferErrorInvalid, @"no such counters, or too few or too many samples");
     const VkQueryPoolCreateInfo info = {
@@ -68,7 +69,7 @@ static std::atomic<bool> sampled;                      // someone made a sample 
     for (NSUInteger i = 0; i < range.length; i++)
         if (vkGetQueryPoolResults(_device->_gpu->handle, _queries, uint32_t(range.location + i), 1, sizeof times[i], &times[i], sizeof times[i],
                                   VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
-            times[i].timestamp = MTLCounterErrorValue;
+            times[i].timestamp = _invalid;
         else
             times[i].timestamp = adreno::nanoseconds(_device->_gpu, times[i].timestamp);
     return data;

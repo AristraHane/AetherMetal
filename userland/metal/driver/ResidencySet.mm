@@ -71,9 +71,10 @@
 - (void)requestResidency {}
 - (void)endResidency {}
 
-- (void)forEachSurface:(NS_NOESCAPE void (^)(AdrenoMemory *memory))visit {
+- (NSSet<id<MTLAllocation>> *)allocationsVisitingSurfaces:(NS_NOESCAPE void (^)(AdrenoMemory *memory))visit {
     @synchronized(self) {
         for (AdrenoMemory *surface in _surfaces) visit(surface);
+        return _committed;
     }
 }
 

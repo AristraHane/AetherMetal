@@ -3,6 +3,7 @@
 #include "PipelineVariants.h"
 #import "CommandBuffer.h"
 #import "FunctionTables.h"
+#import "Metal4.h"
 #include "Hazards.h"
 
 #include <algorithm>
@@ -524,8 +525,23 @@ uint32_t encodedDraws() { return drawsEncoded; }
 - (id<MTLFunctionHandle>)fragmentFunctionHandleWithFunction:(id<MTLFunction>)function {
     return handleOf(function, _descriptor.fragmentLinkedFunctions, _device);
 }
+- (MTLRenderPipelineReflection *)reflection { return _reflection4 ?: [super reflection]; }
+- (MTL4PipelineDescriptor *)newRenderPipelineDescriptorForSpecialization { return [_descriptor4 copy]; }
+- (MTLLinkedFunctions *)linkedAtStage:(MTLRenderStages)stage __attribute__((objc_direct)) {
+    switch (stage) {
+        case MTLRenderStageVertex: return _descriptor.vertexLinkedFunctions;
+        case MTLRenderStageFragment: return _descriptor.fragmentLinkedFunctions;
+        case MTLRenderStageObject: return _descriptor.objectLinkedFunctions;
+        case MTLRenderStageMesh: return _descriptor.meshLinkedFunctions;
+        default: return nil;
+    }
+}
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
-    return handleNamed(name, stage == MTLRenderStageVertex ? _descriptor.vertexLinkedFunctions : _descriptor.fragmentLinkedFunctions, _device);
+    return handleNamed(name, [self linkedAtStage:stage], _device);
+}
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function stage:(MTLRenderStages)stage {
+    if (![function isKindOfClass:AdrenoBinaryFunction.class]) return nil;
+    return handleOf(((AdrenoBinaryFunction *)function)->_function, [self linkedAtStage:stage], _device);
 }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromVertexStageWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
     return [[AdrenoVisibleFunctionTable alloc] initWithDevice:_device descriptor:descriptor];
@@ -546,14 +562,32 @@ uint32_t encodedDraws() { return drawsEncoded; }
     return [_device newRenderPipelineStateWithDescriptor:withFunctions(wider, @"fragmentLinkedFunctions", more.fragmentAdditionalBinaryFunctions)
                                                    error:error];
 }
-- (id)newRenderPipelineStateWithBinaryFunctions:(MTLRenderPipelineFunctionsDescriptor *)functions error:(NSError **)error {
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)more
+                                                                  error:(NSError **)error {
+    if (_descriptor4) {
+        // Reuse the original mesh descriptor and preserve any unspecialized state.
+        MTL4RenderPipelineDynamicLinkingDescriptor *links = [_linking4 copy] ?: [MTL4RenderPipelineDynamicLinkingDescriptor new];
+        auto append = [](MTL4PipelineStageDynamicLinkingDescriptor *stage, NSArray *functions) {
+            if (functions.count) stage.binaryLinkedFunctions = [(stage.binaryLinkedFunctions ?: @[]) arrayByAddingObjectsFromArray:functions];
+        };
+        append(links.vertexLinkingDescriptor, more.vertexAdditionalBinaryFunctions);
+        append(links.fragmentLinkingDescriptor, more.fragmentAdditionalBinaryFunctions);
+        append(links.meshLinkingDescriptor, more.meshAdditionalBinaryFunctions);
+        append(links.objectLinkingDescriptor, more.objectAdditionalBinaryFunctions);
+        id<MTL4Compiler> compiler = [_device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:error];
+        return [compiler newRenderPipelineStateWithDescriptor:_descriptor4 dynamicLinkingDescriptor:links compilerTaskOptions:nil error:error];
+    }
+    MTLRenderPipelineFunctionsDescriptor *functions = [MTLRenderPipelineFunctionsDescriptor new];
+    functions.vertexAdditionalBinaryFunctions = binarySources(more.vertexAdditionalBinaryFunctions, error);
+    if (!functions.vertexAdditionalBinaryFunctions) return nil;
+    functions.fragmentAdditionalBinaryFunctions = binarySources(more.fragmentAdditionalBinaryFunctions, error);
+    if (!functions.fragmentAdditionalBinaryFunctions) return nil;
     return [self newRenderPipelineStateWithAdditionalBinaryFunctions:functions error:error];
 }
 
 // What a debugger asks for.
 REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *)descriptor stage:(MTLRenderStages)stage)
 REFUSED_OBJECT(reflectionForFunctionDescriptor:(MTLFunctionDescriptor *)descriptor)
-REFUSED_OBJECT(newRenderPipelineDescriptorForSpecialization)
 REFUSED_OBJECT(newVertexShaderDebugInfo)
 REFUSED_OBJECT(newFragmentShaderDebugInfo)
 
@@ -652,8 +686,14 @@ REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *
                                                reflection:nil
                                                     error:error];
 }
-- (id)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTLFunction>> *)functions error:(NSError **)error {
-    return [self newComputePipelineStateWithAdditionalBinaryFunctions:functions error:error];
+- (MTLComputePipelineReflection *)reflection { return _reflection4 ?: [super reflection]; }
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function {
+    if (![function isKindOfClass:AdrenoBinaryFunction.class]) return nil;
+    return handleOf(((AdrenoBinaryFunction *)function)->_function, _descriptor.linkedFunctions, _device);
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTL4BinaryFunction>> *)functions error:(NSError **)error {
+    NSArray *sources = binarySources(functions, error);
+    return sources ? [self newComputePipelineStateWithAdditionalBinaryFunctions:sources error:error] : nil;
 }
 
 @end
@@ -743,6 +783,20 @@ REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *
                                                      options:MTLPipelineOptionNone
                                                   reflection:nil
                                                        error:error];
+}
+- (MTLRenderPipelineReflection *)reflection { return _reflection4 ?: [super reflection]; }
+- (MTL4PipelineDescriptor *)newRenderPipelineDescriptorForSpecialization { return [MTL4TileRenderPipelineDescriptor new]; }
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
+    return stage == MTLRenderStageTile ? handleNamed(name, _descriptor.linkedFunctions, _device) : nil;
+}
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function stage:(MTLRenderStages)stage {
+    if (stage != MTLRenderStageTile || ![function isKindOfClass:AdrenoBinaryFunction.class]) return nil;
+    return handleOf(((AdrenoBinaryFunction *)function)->_function, _descriptor.linkedFunctions, _device);
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)more
+                                                                  error:(NSError **)error {
+    NSArray *sources = binarySources(more.tileAdditionalBinaryFunctions, error);
+    return sources ? [self newTileRenderPipelineStateWithAdditionalBinaryFunctions:sources error:error] : nil;
 }
 - (id)tileFunctionHandleWithFunction:(id<MTLFunction>)function { return handleOf(function, _descriptor.linkedFunctions, _device); }
 

@@ -37,6 +37,22 @@ public:
         _changed = true;
     }
     // What a function takes in place of a buffer.
+    void setTextureSlot(uint32_t slot, NSUInteger index) {
+        setTexture(nil, index);
+        _slots[index] = slot;
+    }
+    // All that an argument table can hold, of OTHER; the threadgroup memory stays.
+    void takeBindings(const StageArguments &other, Upkeep &upkeep) {
+        std::copy_n(other._buffers, 31, _buffers);
+        std::copy_n(other._textures, 128, _textures);
+        // The table may replace a binding as soon as the draw or dispatch is encoded.
+        for (AdrenoTexture *__unsafe_unretained texture : _textures)
+            if (texture) upkeep.retain(texture);
+        std::copy_n(other._slots, 128, _slots);
+        std::copy_n(other._samplers, 16, _samplers);
+        _coded = other._coded;
+        _changed = true;
+    }
     void setAddress(uint64_t address, AdrenoMemory *_Nullable memory, NSUInteger index) {
         _buffers[index] = {address, VK_NULL_HANDLE, 0, memory, 0};
         _changed = true;
@@ -44,6 +60,7 @@ public:
     void setStride(NSUInteger stride, NSUInteger index) { _buffers[index].stride = uint32_t(stride); }
     void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) {
         _textures[index] = texture;
+        _slots[index] = 0;
         if (index < 64) {
             const uint64_t bit = uint64_t(1) << index;
             _coded = texture && texture->_codes ? _coded | bit : _coded & ~bit;
@@ -82,7 +99,7 @@ public:
         for (int half = 0; half < 2; half++)
             forEachBit(arguments.textures[half], [&](unsigned i) {
                 const AdrenoTexture *texture = _textures[64 * half + i];
-                *word++ = texture ? texture->_slot : 0;
+                *word++ = texture ? texture->_slot : _slots[64 * half + i];
             });
         for (int half = 0; half < 2; half++)
             forEachBit(arguments.writtenTextures[half], [&](unsigned i) {
@@ -143,6 +160,7 @@ private:
 
     BoundBuffer _buffers[31] = {};
     AdrenoTexture *__unsafe_unretained _Nullable _textures[128] = {};
+    uint32_t _slots[128] = {};                          // of textures known by their names alone, which an argument table has
     uint32_t _samplers[16] = {};
     uint32_t _threadgroupBytes[31] = {};
     uint64_t _coded = 0;

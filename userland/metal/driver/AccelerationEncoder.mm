@@ -219,21 +219,36 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
 }
 
 // The memory for a build's intermediate results, or 0 when it does not have BYTES.
-- (uint64_t)scratch:(id<MTLBuffer>)buffer offset:(NSUInteger)offset bytes:(NSUInteger)bytes __attribute__((objc_direct)) {
+- (uint64_t)scratch:(id<MTLBuffer>)buffer offset:(NSUInteger)offset length:(NSUInteger)length bytes:(NSUInteger)bytes __attribute__((objc_direct)) {
     if (![(id)buffer isKindOfClass:AdrenoBuffer.class]) return 0;
     AdrenoBuffer *scratch = (AdrenoBuffer *)buffer;
-    const uint64_t start = alignUp(scratch->_address + offset, Blueprint::scratchAlignment);
-    return start + bytes <= scratch->_address + scratch->_length ? start : 0;
+    if (offset >= scratch->_length) return 0;
+    const uint64_t address = scratch->_address + offset;
+    const uint64_t start = alignUp(address, Blueprint::scratchAlignment);
+    return (start - address) + bytes <= std::min(length, scratch->_length - offset) ? start : 0;
 }
 
 - (void)build:(MTLAccelerationStructureDescriptor *)descriptor
-           in:(id)target
+           in:(id<MTLAccelerationStructure>)target
       scratch:(id<MTLBuffer>)scratchBuffer
        offset:(NSUInteger)scratchOffset
-      keeping:(AdrenoBuffer *)keptSide __attribute__((objc_direct)) {
-    AdrenoAccelerationStructure *structure = [self structure:target];
+       length:(NSUInteger)length
+    refitting:(id<MTLAccelerationStructure>)source
+      options:(MTLAccelerationStructureRefitOptions)options {
+    AdrenoBuffer *keptSide = nil;
+    if (source) {
+        AdrenoAccelerationStructure *old = [self structure:source];
+        if (!old) return;
+        if (!(options & MTLAccelerationStructureRefitOptionVertexData)) {
+            if (options) return [_owner fail:@"a refit of an acceleration structure for the data of its primitives alone"];
+            if (target) [self copyAccelerationStructure:source toAccelerationStructure:target];
+            return;
+        }
+        if (!(options & MTLAccelerationStructureRefitOptionPerPrimitiveData)) keptSide = old->_side;
+    }
+    AdrenoAccelerationStructure *structure = [self structure:target ?: source];
     if (!structure) return;
-    Blueprint blueprint(descriptor);
+    Blueprint blueprint(descriptor, _device);
     if (blueprint.problem ?: blueprint.missing) return [_owner fail:blueprint.problem ?: blueprint.missing];
     for (id one in blueprint.instanced) {
         AdrenoAccelerationStructure *instanced = [self structure:one];
@@ -243,7 +258,7 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     const auto sizes = blueprint.sizes(_device);
     if (sizes.structure > alignUp(structure->_bytes, bufferAlignment))
         return [_owner fail:[NSString stringWithFormat:@"an acceleration structure of %lu bytes in %lu", sizes.structure, structure->_bytes]];
-    const uint64_t scratch = [self scratch:scratchBuffer offset:scratchOffset bytes:sizes.scratch + sizes.instances];
+    const uint64_t scratch = [self scratch:scratchBuffer offset:scratchOffset length:length bytes:sizes.scratch + sizes.instances];
     if (!scratch) return [_owner fail:@"an acceleration structure with less scratch memory than accelerationStructureSizesWithDescriptor: says"];
     AdrenoBuffer *side = keptSide;
     if (!adreno::canBuild(_device->_gpu) || (!side && ![self makeSide:&side of:blueprint]))
@@ -289,7 +304,7 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
                         descriptor:(MTLAccelerationStructureDescriptor *)descriptor
                      scratchBuffer:(id<MTLBuffer>)scratchBuffer
                scratchBufferOffset:(NSUInteger)offset {
-    [self build:descriptor in:structure scratch:scratchBuffer offset:offset keeping:nil];
+    [self build:descriptor in:structure scratch:scratchBuffer offset:offset length:NSUIntegerMax refitting:nil options:0];
 }
 
 // Mesa has no update of a structure: this builds it again, from the same number of primitives as before.
@@ -299,14 +314,8 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
                      scratchBuffer:(id<MTLBuffer>)scratchBuffer
                scratchBufferOffset:(NSUInteger)offset
                            options:(MTLAccelerationStructureRefitOptions)options {
-    AdrenoAccelerationStructure *old = [self structure:source];
-    if (!old) return;
-    if (options & MTLAccelerationStructureRefitOptionVertexData) {
-        AdrenoBuffer *kept = options & MTLAccelerationStructureRefitOptionPerPrimitiveData ? nil : old->_side;
-        return [self build:descriptor in:destination ?: source scratch:scratchBuffer offset:offset keeping:kept];
-    }
-    if (options) return [_owner fail:@"a refit of an acceleration structure for the data of its primitives alone"];
-    if (destination) [self copyAccelerationStructure:source toAccelerationStructure:destination];
+    if (!source) return [self refuse:_cmd];
+    [self build:descriptor in:destination scratch:scratchBuffer offset:offset length:NSUIntegerMax refitting:source options:options];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)source
                         descriptor:(MTLAccelerationStructureDescriptor *)descriptor

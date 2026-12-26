@@ -76,6 +76,16 @@ public:
     // rest of the pass goes on with it.
     void split(AdrenoCommandBuffer *commandBuffer, PassPart *part);
 
+    // The next part of a Metal 4 pass can belong to another command buffer. Keep even memoryless attachments until it finishes.
+    void keepBetweenEncoders(bool suspend, bool resume) {
+        _split = true;
+        if (resume) _kept = 0xff;
+        forEachAttachment([&](Attachment &one) {
+            if (suspend) one.store = MTLStoreActionStore;
+            if (resume) one.load = MTLLoadActionLoad;
+        });
+    }
+
     uint32_t width() const { return _width; }
     uint32_t height() const { return _height; }
     bool isOpenGL() const { return _openGL; }

@@ -588,7 +588,7 @@ API_AVAILABLE(ios(26.0), macos(26.0)) static void run4(id<MTL4CommandQueue> q, i
 }
 static GTStatus metal4(NSMutableString *v, int what) {
     if (@available(iOS 26, macOS 26, *)) {
-        if (!gForce && ![gDev supportsFamily:(MTLGPUFamily)5002])
+        if (!gTry && !gForce && ![gDev supportsFamily:MTLGPUFamilyMetal4])
             gt_skip(@"family metal4 is not claimed");
         gt_can(gDev, @selector(newMTL4CommandQueue));
         NSError *er = nil;
@@ -693,8 +693,87 @@ static GTStatus metal4(NSMutableString *v, int what) {
     }
     gt_skip(@"needs iOS 26");
 }
+#include "metal4.inc"
+#include "metal4_render.inc"
+#include "metal4compiler.inc"
+#include "metal4_sparse.inc"
 T(m4_compute) { return metal4(v, 0); }
 T(m4_render) { return metal4(v, 1); }
+
+T(m4_ray) {
+    Test4 t = start4();
+    rt();
+    id<MTLBuffer> vertices = soup();
+    MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+    g.vertexBuffer = MTL4BufferRangeMake(vertices.gpuAddress, vertices.length);
+    g.vertexStride = 12;
+    g.vertexFormat = MTLAttributeFormatFloat3;
+    g.triangleCount = TRI;
+    g.opaque = YES;
+    MTL4PrimitiveAccelerationStructureDescriptor *primitives = [MTL4PrimitiveAccelerationStructureDescriptor new];
+    primitives.geometryDescriptors = @[ g ];
+    MTLAccelerationStructureSizes ps = [gDev accelerationStructureSizesWithDescriptor:primitives];
+    NEED(ps.accelerationStructureSize, @"empty Metal 4 triangle structure");
+    id<MTLAccelerationStructure> bottom = [gDev newAccelerationStructureWithSize:ps.accelerationStructureSize];
+    NEED(bottom, @"no triangle structure");
+
+    enum { N = 2 };
+    simd_float4x4 transforms[N];
+    id<MTLBuffer> rows = gt_buf(NULL, N * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor));
+    MTLIndirectAccelerationStructureInstanceDescriptor *row = rows.contents;
+    for (int i = 0; i < N; i++) {
+        transforms[i] = matrix_identity_float4x4;
+        transforms[i].columns[0].x = .45f;
+        transforms[i].columns[3].x = i - .5f;
+        for (int k = 0; k < 4; k++) {
+            simd_float4 col = transforms[i].columns[k];
+            row[i].transformationMatrix.columns[k] = MTLPackedFloat3Make(col.x, col.y, col.z);
+        }
+        row[i].mask = 0xff;
+        row[i].options = MTLAccelerationStructureInstanceOptionOpaque;
+        row[i].accelerationStructureID = bottom.gpuResourceID;
+    }
+    MTL4InstanceAccelerationStructureDescriptor *instances = [MTL4InstanceAccelerationStructureDescriptor new];
+    instances.instanceDescriptorBuffer = MTL4BufferRangeMake(rows.gpuAddress, rows.length);
+    instances.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    instances.instanceCount = N;
+    MTLAccelerationStructureSizes ts = [gDev accelerationStructureSizesWithDescriptor:instances];
+    NEED(ts.accelerationStructureSize, @"empty Metal 4 instance structure");
+    id<MTLAccelerationStructure> top = [gDev newAccelerationStructureWithSize:ts.accelerationStructureSize];
+    id<MTLBuffer> scratch = [gDev newBufferWithLength:MAX(16, MAX(ps.buildScratchBufferSize, ts.buildScratchBufferSize))
+                                              options:MTLResourceStorageModePrivate];
+    NEED(top && scratch, @"no instances or scratch buffer");
+    MTL4BufferRange work = MTL4BufferRangeMake(scratch.gpuAddress, scratch.length);
+    id<MTLBuffer> compact = gt_buf(NULL, 16), output = gt_buf(NULL, R * R * sizeof(Hit));
+    memset(compact.contents, 0xff, 16);
+    MTL4ComputePipelineDescriptor *pd = [MTL4ComputePipelineDescriptor new];
+    pd.computeFunctionDescriptor = fn4(@"rt", @"trace_inst");
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [t.compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&error];
+    NEED(pipeline, @"ray pipeline: %@", error);
+    begin4(&t, @[ vertices, rows, bottom, top, scratch, compact, output ]);
+    id<MTL4ComputeCommandEncoder> e = [t.buffer computeCommandEncoder];
+    [e buildAccelerationStructure:bottom descriptor:primitives scratchBuffer:work];
+    [e barrierAfterEncoderStages:MTLStageAccelerationStructure
+             beforeEncoderStages:MTLStageAccelerationStructure
+               visibilityOptions:MTL4VisibilityOptionDevice];
+    [e writeCompactedAccelerationStructureSize:bottom toBuffer:MTL4BufferRangeMake(compact.gpuAddress + 8, 8)];
+    [e buildAccelerationStructure:top descriptor:instances scratchBuffer:work];
+    [e barrierAfterEncoderStages:MTLStageAccelerationStructure beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [e setComputePipelineState:pipeline];
+    [e setArgumentTable:t.table];
+    [t.table setResource:top.gpuResourceID atBufferIndex:0];
+    [t.table setAddress:output.gpuAddress atIndex:1];
+    [e dispatchThreads:MTLSizeMake(R, R, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [e endEncoding];
+    [t.buffer endCommandBuffer];
+    run4(t.queue, t.buffer);
+    const uint64_t *n = compact.contents;
+    NEED(n[0] == UINT64_MAX && n[1] && n[1] <= ps.accelerationStructureSize, @"64-bit compacted size %llu", n[1]);
+    int hits = judge([NSData dataWithBytes:output.contents length:output.length], N, transforms, @"Metal 4 instances");
+    SAY(@"%d triangles, %d instances, %d hits, compacted %llu bytes", TRI, N, hits, n[1]);
+    return GT_PASS;
+}
 
 // ---- the system's libraries ----
 T(mps) {
@@ -807,6 +886,18 @@ const GTest gt_new[] = {{"tile.programmable_blending", framebuffer_fetch},
                         {"ray.fragment", ray_render},
                         {"metal4.compute", m4_compute},
                         {"metal4.render", m4_render},
+                        {"metal4.indirect", m4_indirect},
+                        {"metal4.depth", m4_depth},
+                        {"metal4.counters", m4_counters},
+                        {"metal4.ray", m4_ray},
+                        {"metal4.resume", m4_resume},
+                        {"metal4.mesh", m4_mesh},
+                        {"metal4.tile", m4_tile},
+                        {"metal4.compiler", m4_compiler},
+                        {"metal4.sparse", m4_sparse},
+#if TARGET_OS_IOS
+                        {"metal4.drawable", m4_drawable},
+#endif
                         {"lib.mps", mps},
                         {"lib.core_image", core_image},
                         {"lib.metalfx", metalfx},

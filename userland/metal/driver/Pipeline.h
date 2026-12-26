@@ -19,6 +19,9 @@ struct CommandName {
 std::vector<id> namedPipelines(Class kind);
 uint32_t encodedDraws();
 
+// The Metal 3 compiler links a Metal 4 binary function using its original function.
+NSArray<id<MTLFunction>> *_Nullable binarySources(NSArray<id<MTL4BinaryFunction>> *_Nullable functions, NSError *_Nullable *_Nullable error);
+
 constexpr NSUInteger mostLaunched = 1024;              // threadgroups of a mesh grid, where an object function sets no limit of its own
 
 // What an encoder needs of a pipeline's stage: its arguments, and the samplers the function brings itself.
@@ -49,6 +52,9 @@ struct MeshStage {
 @public
     VkPipeline _pipeline;
     StageInterface _vertex, _fragment;
+    MTLRenderPipelineReflection *_Nullable _reflection4;
+    MTL4PipelineDescriptor *_Nullable _descriptor4;     // before specialization
+    MTL4RenderPipelineDynamicLinkingDescriptor *_Nullable _linking4;
     VertexBuffers _vertexBuffers;
     shader::Tessellation _tessellation;
     MTLTessellationFactorStepFunction _factorStep;
@@ -81,6 +87,7 @@ struct MeshStage {
 @public
     VkPipeline _pipeline;
     StageInterface _kernel;
+    MTLComputePipelineReflection *_Nullable _reflection4;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
 }
@@ -98,6 +105,7 @@ struct MeshStage {
 @public
     VkPipeline _pipeline;
     StageInterface _tile;
+    MTLRenderPipelineReflection *_Nullable _reflection4;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
     uint8_t _usedColors, _writtenColors;               // the colour attachments it reads or writes

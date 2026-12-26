@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #import "Barriers.h"
+#import "Heap.h"
 
 #include <memory>
 #include <unordered_map>
@@ -30,6 +31,9 @@ TextureShape shapeOf(MTLTextureDescriptor *);
 struct Sparse {
     adreno::SparseTile tile;                           // in blocks
     adreno::SparseTail tail;
+    NSUInteger placementBytes = 0;
+    std::unordered_map<uint64_t, PlacementPage> mappings;   // guarded by the common backing allocation
+    std::vector<PlacementPage> uncertain;              // possible additional backing after a failed rollback
     std::unordered_map<uint64_t, uint32_t> tiles;      // which tile of the heap one of these has; guarded by the heap's lock
 };
 // The size of a sparse tile of BYTES, in blocks of that format; nothing for a format that sparse textures do not have.
@@ -66,7 +70,7 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat, NSUInteger bytes);
 - (nullable instancetype)initInHeapOf:(AdrenoDevice *)device memory:(nullable AdrenoMemory *)memory descriptor:(MTLTextureDescriptor *)descriptor;
 - (bool)bindAtOffset:(NSUInteger)offset;
 // One whose tiles come from HEAP.
-- (nullable instancetype)initInSparseHeap:(AdrenoHeap *)heap
+- (nullable instancetype)initInSparseHeap:(nullable AdrenoHeap *)heap
                                    device:(AdrenoDevice *)device
                                    memory:(AdrenoMemory *)memory
                                 tileBytes:(NSUInteger)bytes
@@ -118,6 +122,11 @@ private:
     };
     std::vector<Use> _uses;
 };
+
+@interface AdrenoTexture (Placement)
+- (void)updateMappings:(const MTL4UpdateSparseTextureMappingOperation *)operations count:(NSUInteger)count heap:(nullable AdrenoHeap *)heap;
+- (void)copyMappingsFrom:(AdrenoTexture *)source operations:(const MTL4CopySparseTextureMappingOperation *)operations count:(NSUInteger)count;
+@end
 
 @interface AdrenoTexture (Bytes)
 // Moves REGION between the texture and CPU memory with rows of BYTESPERROW.

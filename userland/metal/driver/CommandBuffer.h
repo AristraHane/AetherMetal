@@ -40,6 +40,7 @@ struct Segment {
 - (void)updateFence:(AdrenoFence *)fence after:(Units)units;
 - (void)waitForFence:(AdrenoFence *)fence before:(Units)units;
 
+- (void)takeWorkOf:(AdrenoCommandBuffer *)recorded;    // which was never committed and is empty from here on
 - (void)close;                                         // before it is submitted
 // Whether its scheduled handlers may run on this thread: a client's may want a lock that whoever commits holds.
 - (bool)mayHandleHere;

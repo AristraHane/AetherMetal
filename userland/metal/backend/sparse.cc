@@ -1,11 +1,12 @@
 // Copyright (c) 2026 @hane.fly
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Images whose tiles get memory one by one. Turnip lays them out as it does for Vulkan's sparse images, except that the tiles are Metal's,
+// Images and buffers whose tiles get memory one by one. Turnip lays them out as it does for Vulkan's sparse images, except that the tiles are Metal's,
 // of 16 KiB and up, and that every image binds from the one allocation of its heap.
 #include "device.h"
 
 #include <algorithm>
 
+#include "tu_buffer.h"
 #include "tu_image.h"
 #include "util/u_math.h"
 
@@ -21,6 +22,15 @@ VkResult makeSparseImage(Device *d, const VkImageCreateInfo &wanted, const Alloc
     info.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
     tu_darwin_sparse_memory = tu_darwin_handle(tu_device_memory_from_handle(memory.memory)->bo);
     const VkResult result = vkCreateImage(d->handle, &info, nullptr, out);
+    tu_darwin_sparse_memory = 0;
+    return result;
+}
+
+VkResult makeSparseBuffer(Device *d, const VkBufferCreateInfo &wanted, const Allocation &memory, VkBuffer *out) {
+    VkBufferCreateInfo info = wanted;
+    info.flags |= VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    tu_darwin_sparse_memory = tu_darwin_handle(tu_device_memory_from_handle(memory.memory)->bo);
+    const VkResult result = vkCreateBuffer(d->handle, &info, nullptr, out);
     tu_darwin_sparse_memory = 0;
     return result;
 }
@@ -62,6 +72,7 @@ struct Bindings {
             }
         }
         if (message.head.count == mostBindings) send();
+        if (refused) return;
         message.all[message.head.count++] = {.page = at, .memory = memory, .pages = pages};
     }
     void send() {
@@ -70,6 +81,29 @@ struct Bindings {
         message.head.count = 0;
     }
 };
+
+size_t bindBufferTiles(VkBuffer handle, uint32_t tileBytes, uint32_t first, std::span<const uint32_t> tiles) {
+    const tu_buffer *buffer = tu_buffer_from_handle(handle);
+    const uint32_t pages = tileBytes / page;
+    const uint64_t count = (buffer->vk.size + tileBytes - 1) / tileBytes;
+    if (first > count || tiles.size() > count - first) return 0;
+    Bindings bindings(tu_darwin_handle(buffer->vma.kgsl.virtual_bo));
+    size_t done = 0;
+    for (size_t i = 0; i < tiles.size(); i++) {
+        const uint64_t offset = (first + i) * uint64_t(tileBytes);
+        const uint32_t memory = tiles[i] == TileBinding::nothing ? GpuBindNothing : tiles[i] * pages;
+        // A buffer need not end on a Metal tile boundary. The kernel rounds its size up to a GPU page.
+        const uint64_t bytes = std::min<uint64_t>(tileBytes, buffer->vk.size - offset);
+        bindings.add(offset, memory, (bytes + page - 1) / page);
+        // Limit the time spent under the kernel's page table lock, even when many tiles coalesce into one binding.
+        if (bindings.message.head.count == mostBindings || (i + 1 - done) * tileBytes >= (1u << 22) || i + 1 == tiles.size()) {
+            bindings.send();
+            if (bindings.refused) break;
+            done = i + 1;
+        }
+    }
+    return done;
+}
 
 bool bindTiles(Device *d, VkImage handle, SparseTile tile, const SparseTail &tail, std::span<const TileBinding> tiles) {
     const tu_image *image = tu_image_from_handle(handle);
@@ -80,6 +114,7 @@ bool bindTiles(Device *d, VkImage handle, SparseTile tile, const SparseTail &tai
     fdl6_get_ubwc_macrotile_size(&layout, &macroWidth, &macroHeight);
     Bindings bindings(tu_darwin_handle(image->vma.kgsl.virtual_bo));
     for (const TileBinding &one : tiles) {
+        if (bindings.refused) return false;
         const uint32_t first = one.memory == TileBinding::nothing ? GpuBindNothing : one.memory * tilePages;
         const auto memory = [&](uint32_t pages) { return first == GpuBindNothing ? first : first + pages; };
         if (one.level >= tail.firstLevel) {            // of which x counts pieces as large as a tile

@@ -320,6 +320,8 @@ void convertTimes(const Rows &rows) {
                               nir_ishl_imm(b, nir_umul_2x32_64(b, nir_unpack_64_2x32_split_y(b, quotient), nir_imm_int(b, 625)), 32));
     nir_def *time = nir_iadd(b, nir_iadd(b, whole, nir_u2u64(b, rest)), rows.address(offsetof(adreno::TimeRows, zero)));
     nir_store_global(b, nir_unpack_64_2x32(b, time), address, .align_mul = 8);
+    nir_push_else(b, nullptr);
+    nir_store_global(b, rows.load(offsetof(adreno::TimeRows, invalid), 2), address, .align_mul = 8);
     nir_pop_if(b, nullptr);
 }
 

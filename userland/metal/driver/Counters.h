@@ -17,6 +17,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface AdrenoCounterSamples : NSObject <MTLCounterSampleBuffer> {
 @public
     VkQueryPool _queries;
+    uint64_t _invalid;                                 // missing samples resolve to all ones in Metal 3 and zero in Metal 4
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device
                              descriptor:(MTLCounterSampleBufferDescriptor *)descriptor

@@ -52,7 +52,7 @@ enum class Purgeable : uint8_t { Keep, Volatile, Empty };
 // Not for imports.
 Purgeable setPurgeable(Device *, const Allocation &, Purgeable);
 
-// ---- images whose tiles are bound to the pages of one allocation
+// ---- sparse images and buffers whose tiles are bound to the pages of one allocation
 
 bool canBind(const Device *);                          // the kernel leaves tiles without memory reading zero and losing what is written
 struct SparseTile { uint32_t width, height; };         // in blocks of the format, a power of two of at least four pages
@@ -70,6 +70,10 @@ struct TileBinding {
 };
 // Takes effect at once, whatever the GPU is doing. False when the kernel refused some.
 bool bindTiles(Device *, VkImage, SparseTile, const SparseTail &, std::span<const TileBinding>);
+
+VkResult makeSparseBuffer(Device *, const VkBufferCreateInfo &, const Allocation &memory, VkBuffer *);
+// Bind consecutive buffer tiles to the listed tiles of MEMORY (TileBinding::nothing unbinds). Returns the number bound.
+size_t bindBufferTiles(VkBuffer, uint32_t tileBytes, uint32_t first, std::span<const uint32_t> tiles);
 
 // ---- the heap of shader_abi.h
 

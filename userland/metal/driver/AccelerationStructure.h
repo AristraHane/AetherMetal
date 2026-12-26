@@ -29,7 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // What a descriptor asks to build, in Vulkan's words.
 struct Blueprint {
-    explicit Blueprint(MTLAccelerationStructureDescriptor *descriptor);
+    Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevice *device);
 
     NSString *_Nullable problem = nil;                 // why it can be neither built nor measured
     NSString *_Nullable missing = nil;                 // what it cannot be built without; its sizes need no buffers

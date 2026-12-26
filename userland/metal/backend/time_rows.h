@@ -5,9 +5,10 @@
 
 namespace adreno {
 
-// What the shader reads that turns timestamps into nanoseconds, in place. One of all ones is none and stays so.
+// What the shader reads that turns timestamps into nanoseconds, in place. All ones denotes a missing sample.
 struct TimeRows {
     uint64_t times;                                    // address of the first of them
+    uint64_t invalid;                                  // value to write in place of a missing sample
     uint64_t zero;                                     // firstNanosecond()
 };
 

@@ -2,8 +2,8 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # What is supported, and what is not
 
-The driver claims `MTLGPUFamilyApple1` to `Apple7`, `Mac1` and `Mac2`, `Common1` to `Common3` and `Metal3`. A family is claimed only when
-the tests of what it adds pass on the device. What is missing is refused with a message that names it, in the process's standard error:
+The driver reports `MTLGPUFamilyApple1` to `Apple7`, `Mac1` and `Mac2`, `Common1` to `Common3`, `Metal3` and `Metal4`.
+The [tests](TESTING.md) cover specific features on one device. A refusal can appear on the process's standard error in this form.
 
 ```
 Adreno Metal: refused: <program>: <what>
@@ -32,23 +32,44 @@ Upstream TurnipMetal at v0.15.0 refuses these or has only part of them. Most hav
 | OpenGL ES | What the system's OpenGL ES renderer asks of a Metal driver: images of windows, which way up they are, points and lines | – |
 | Displays | Shared events between the window server and the display driver (`GPU_SWAP_EVENTS`), which Core Animation uses once Apple7 is claimed | – |
 
+## Metal 4
+
+`supportsFamily(.metal4)` returns true. The [Metal 4 tests](TESTING.md#metal-4) exercise these parts of the API.
+
+- Command queues, allocators, reusable command buffers, residency sets, events, barriers, commit feedback and drawable presentation.
+- Argument tables with up to 31 buffers, 128 textures and 16 samplers. Compute and render encoders support copies, indirect dispatches
+  and draws, depth testing, suspended and resumed passes, mesh and tile shaders, and building acceleration structures.
+- Synchronous and asynchronous compilation, function constants, static and binary linking. Render pipeline specialisation covers
+  colour formats, blending and write masks. The driver leaves the flags for general pipeline state object (PSO) specialisation
+  and late-bound render targets off.
+- Timestamp heaps with CPU and GPU resolves. Other counter types and sampling individual command batches are unavailable.
+
+Placement sparse buffers and textures need kernel support for sparse bindings. Check `supportsPlacementSparse` and query the tile size
+for the format and page size (16, 64 or 256 KiB). Private placement heaps for these resources share a fixed pool per device.
+If a heap is created first, the pool holds the larger of 16 MiB and the heap size. Creating a placement sparse resource first fixes
+the pool at 16 MiB. Later heaps must fit in the remaining space. The queue can update or copy mappings. Copies keep the source
+mapped and the two resources share writes.
+
+Metal 4 machine learning pipelines, tensor operations, archives, conditional execution and acceleration structure serialisation are
+unsupported. For indirect compute, dispatch threadgroups with an explicit threadgroup size.
+
 ## Limits
 
 These are refused or missing today:
 
-- **Metal 4**: no part of it. `supportsFamily(.metal4)` is false.
 - **MSAA**: 2 and 4 samples. The driver does not offer 8.
 - **Lossy texture compression** (Apple8) and everything that later Apple families add.
 - **64-bit atomics on textures.**
 - **Ray tracing**: no curves, motion or instances of instances, no serialising of acceleration structures, no refit that changes only the
   data of primitives, and no writing of geometry back.
-- **Mesh shaders**: object and mesh functions do not see what earlier vertex or fragment functions wrote in the same render pass. When the
-  GPU decides how many meshes there are, their memory is a guess of 64 MB. Mesh draws in indirect command buffers are refused.
+- **Mesh shaders** need a separate hardware pass to see earlier vertex or fragment writes. An explicit Metal 4 barrier between
+  those stages splits the pass, which is unavailable during a visibility query. For GPU-determined mesh counts, the initial
+  memory estimate is 64 MiB. Mesh draws in indirect command buffers are refused.
 - **Tile shaders**: a dispatch ends the hardware's render pass and starts another, so they cost more than on Apple's GPUs. Not with
   several samples, and not with the eighth colour attachment.
 - **Vertex amplification** together with indirect command buffers or mesh shaders.
 - **Rasterization rate maps** are accepted but have no effect: every rate is 1. Pictures are right, only not cheaper.
-- **Sparse textures**: moving mappings between textures is written, but has no test.
+- **Sparse textures** require single-sample colour formats in 2D, 2D array, cube or cube array textures. Sparse depth attachments are unavailable.
 - **Custom border colours, YCbCr 12-bit formats.**
 - Tiles and raster order groups are answered with *no* to Core Animation's private questions for them, on purpose: it would use them for
   Apple's display hardware.

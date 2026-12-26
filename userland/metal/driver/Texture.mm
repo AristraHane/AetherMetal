@@ -154,7 +154,10 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
         info.blockBytes > 16 || format::coded(pixelFormat))
         return {};
     const int blocks = std::countr_zero(bytes / info.blockBytes);
-    return {1u << (blocks + 1) / 2, 1u << blocks / 2};
+    // On 8-channel Adreno, a macrotile's in-page addressing changes every four blocks of 256 bytes.
+    // A movable tile must span a full eight-block period on both axes, even for the smallest Metal page.
+    const int shift = bytes == 16384 && info.blockBytes <= 4 ? 1 : 0;
+    return {1u << ((blocks + 1) / 2 + shift), 1u << (blocks / 2 - shift)};
 }
 
 @implementation AdrenoTexture {
@@ -228,7 +231,10 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
         .pViewFormats = twins,
     };
     // An image for views of any format keeps its channels in another order than the display reads.
-    const bool anyView = (_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed, twinView = twins[0] != twins[1];
+    // Keep sparse RG8 on the same microtile layout as other two-byte formats even without a requested view.
+    const bool anyView = ((_shape.usage & MTLTextureUsagePixelFormatView) && !_compressed) ||
+                         (_sparse && format::info(_shape.pixelFormat).blockBytes == 2);
+    const bool twinView = twins[0] != twins[1];
     const bool is3D = _shape.type == MTLTextureType3D;
     const bool is1D = _shape.type == MTLTextureType1D || _shape.type == MTLTextureType1DArray;
     VkImageUsageFlags usage = self.imageUsage;
@@ -287,6 +293,7 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
     self = [self initWithDevice:device memory:memory shape:shape options:descriptor.resourceOptions];
     _sparse = std::make_unique<Sparse>();
     _sparse->tile = tile;
+    if (!heap) _sparse->placementBytes = bytes;
     if (![self createImage:nullptr]) return nil;
     _sparse->tail = adreno::sparseTail(_image, tile);
     _heap = heap;
@@ -844,6 +851,12 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
     return owner;
 }
 - (BOOL)isSparse { return self.imageOwner->_sparse != nullptr; }
+- (NSUInteger)allocatedSize {
+    AdrenoTexture *owner = self.imageOwner;
+    const Sparse *sparse = owner->_sparse.get();
+    if (!sparse || !sparse->placementBytes) return [super allocatedSize];
+    @synchronized(owner->_memory) { return sparse->mappings.size() * sparse->placementBytes; }
+}
 - (MTLTextureSparseTier)sparseTextureTier { return self.isSparse ? MTLTextureSparseTier1 : MTLTextureSparseTierNone; }
 - (NSUInteger)firstMipmapInTail {                      // zero for every texture that is not sparse
     const Sparse *sparse = self.imageOwner->_sparse.get();
@@ -873,7 +886,8 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
 - (BOOL)isFramebufferOnly { return _shape.usage == MTLTextureUsageRenderTarget; }
 
 - (MTLResourceID)gpuResourceID {
-    if (_codes) logRefusal([NSString stringWithFormat:@"pixel format %lu in an argument buffer", _shape.pixelFormat]);
+    // A Metal 4 argument table gets just this number, but a texture can have a second plane, a copy or a conversion.
+    if (_slot) @synchronized(_device->_textureIDs) { [_device->_textureIDs setObject:self forKey:@(_slot)]; }
     return {_slot};
 }
 - (NSUInteger)gpuHandle { return self.gpuResourceID._impl; }

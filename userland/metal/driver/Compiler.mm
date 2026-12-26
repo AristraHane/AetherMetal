@@ -133,8 +133,9 @@ id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
 
 // The AIR slice of a universal library.
 // iOS looks in a program for pipelines made ahead of time under this name, and takes an answer for granted.
-- (const void *)targetDeviceInfo {
-    static const struct { uint64_t target; uint32_t version; const char *name; } info = {0, 1, "adreno-840"};
+struct MTLTargetDeviceArch { uint64_t target; uint32_t version; const char *name; };
+- (const MTLTargetDeviceArch *)targetDeviceInfo {
+    static const MTLTargetDeviceArch info = {0, 1, "adreno-840"};
     return &info;
 }
 

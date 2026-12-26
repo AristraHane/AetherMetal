@@ -24,6 +24,107 @@ uint32_t vertexBytes(VkFormat format) {
     }
 }
 
+// A Metal 4 range names GPU memory directly. Its offset into the device-wide buffer is its address.
+// Check the supplied extent here, while we still have it. Size queries can omit all the buffers.
+struct Ranges {
+    AdrenoBuffer *all;
+    bool shortInput = false;
+
+    AdrenoBuffer *buffer(MTL4BufferRange range, NSUInteger count, NSUInteger bytes, NSUInteger stride = 0) {
+        if (!range.bufferAddress) return nil;
+        if (count && bytes) {
+            const uint64_t limit = std::min<uint64_t>(range.length, all->_length - std::min<uint64_t>(all->_length, range.bufferAddress));
+            if (limit < bytes || (count - 1) > (limit - bytes) / (stride ?: bytes)) shortInput = true;
+        }
+        return all;
+    }
+};
+
+MTLAccelerationStructureGeometryDescriptor *geometryOf(MTL4AccelerationStructureGeometryDescriptor *source, Ranges &ranges) {
+    MTLAccelerationStructureGeometryDescriptor *geometry;
+    NSUInteger count;
+    if ([source isKindOfClass:MTL4AccelerationStructureTriangleGeometryDescriptor.class]) {
+        auto *in = (MTL4AccelerationStructureTriangleGeometryDescriptor *)source;
+        auto *out = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        count = out.triangleCount = in.triangleCount;
+        out.vertexFormat = in.vertexFormat;
+        out.vertexStride = in.vertexStride;
+        out.indexType = in.indexType;
+        const NSUInteger vertices = 3 * std::min(count, mostPrimitives);
+        const auto format = format::vertex(MTLVertexFormat(in.vertexFormat ?: MTLAttributeFormatFloat3), true);
+        out.indexBuffer = ranges.buffer(in.indexBuffer, vertices, in.indexType == MTLIndexTypeUInt16 ? 2 : 4);
+        out.indexBufferOffset = in.indexBuffer.bufferAddress;
+        out.vertexBuffer = ranges.buffer(in.vertexBuffer, out.indexBuffer && vertices ? 1 : vertices, vertexBytes(format), in.vertexStride);
+        out.vertexBufferOffset = in.vertexBuffer.bufferAddress;
+        out.transformationMatrixBuffer = ranges.buffer(in.transformationMatrixBuffer, 1, sizeof(MTLPackedFloat4x3));
+        out.transformationMatrixBufferOffset = in.transformationMatrixBuffer.bufferAddress;
+        out.transformationMatrixLayout = in.transformationMatrixLayout;
+        geometry = out;
+    } else if ([source isKindOfClass:MTL4AccelerationStructureBoundingBoxGeometryDescriptor.class]) {
+        auto *in = (MTL4AccelerationStructureBoundingBoxGeometryDescriptor *)source;
+        auto *out = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
+        count = out.boundingBoxCount = in.boundingBoxCount;
+        out.boundingBoxStride = in.boundingBoxStride;
+        out.boundingBoxBuffer = ranges.buffer(in.boundingBoxBuffer, count, sizeof(MTLAxisAlignedBoundingBox), in.boundingBoxStride);
+        out.boundingBoxBufferOffset = in.boundingBoxBuffer.bufferAddress;
+        geometry = out;
+    } else return nil;
+    geometry.intersectionFunctionTableOffset = source.intersectionFunctionTableOffset;
+    geometry.opaque = source.opaque;
+    geometry.allowDuplicateIntersectionFunctionInvocation = source.allowDuplicateIntersectionFunctionInvocation;
+    geometry.primitiveDataStride = source.primitiveDataStride;
+    geometry.primitiveDataElementSize = source.primitiveDataElementSize;
+    geometry.primitiveDataBuffer = ranges.buffer(source.primitiveDataBuffer, count, source.primitiveDataElementSize, source.primitiveDataStride);
+    geometry.primitiveDataBufferOffset = source.primitiveDataBuffer.bufferAddress;
+    return geometry;
+}
+
+// Instance rows in Metal 4 always hold resource IDs, including when their count is known at encode time.
+template <typename Input, typename Output>
+bool readInstances4(Input *in, Output *out, NSUInteger count, Ranges &ranges) {
+    if (in.instanceDescriptorType != MTLAccelerationStructureInstanceDescriptorTypeIndirect) return false;
+    out.instanceDescriptorType = in.instanceDescriptorType;
+    out.instanceDescriptorStride = in.instanceDescriptorStride;
+    out.instanceTransformationMatrixLayout = in.instanceTransformationMatrixLayout;
+    out.instanceDescriptorBuffer = ranges.buffer(in.instanceDescriptorBuffer, count, sizeof(MTLIndirectAccelerationStructureInstanceDescriptor),
+                                                 in.instanceDescriptorStride);
+    out.instanceDescriptorBufferOffset = in.instanceDescriptorBuffer.bufferAddress;
+    return true;
+}
+
+MTLAccelerationStructureDescriptor *descriptorOf(MTL4AccelerationStructureDescriptor *source, Ranges &ranges) {
+    MTLAccelerationStructureDescriptor *descriptor;
+    if ([source isKindOfClass:MTL4PrimitiveAccelerationStructureDescriptor.class]) {
+        auto *in = (MTL4PrimitiveAccelerationStructureDescriptor *)source;
+        auto *out = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        auto *geometries = [NSMutableArray arrayWithCapacity:in.geometryDescriptors.count];
+        for (MTL4AccelerationStructureGeometryDescriptor *geometry in in.geometryDescriptors) {
+            auto *one = geometryOf(geometry, ranges);
+            if (!one) return nil;
+            [geometries addObject:one];
+        }
+        out.geometryDescriptors = geometries;
+        out.motionKeyframeCount = in.motionKeyframeCount;
+        descriptor = out;
+    } else if ([source isKindOfClass:MTL4InstanceAccelerationStructureDescriptor.class]) {
+        auto *in = (MTL4InstanceAccelerationStructureDescriptor *)source;
+        auto *out = [MTLInstanceAccelerationStructureDescriptor descriptor];
+        if (in.motionTransformCount || !readInstances4(in, out, in.instanceCount, ranges)) return nil;
+        out.instanceCount = in.instanceCount;
+        descriptor = out;
+    } else if ([source isKindOfClass:MTL4IndirectInstanceAccelerationStructureDescriptor.class]) {
+        auto *in = (MTL4IndirectInstanceAccelerationStructureDescriptor *)source;
+        auto *out = [MTLIndirectInstanceAccelerationStructureDescriptor descriptor];
+        if (in.maxMotionTransformCount || !readInstances4(in, out, in.maxInstanceCount, ranges)) return nil;
+        out.maxInstanceCount = in.maxInstanceCount;
+        out.instanceCountBuffer = ranges.buffer(in.instanceCountBuffer, 1, sizeof(uint32_t));
+        out.instanceCountBufferOffset = in.instanceCountBuffer.bufferAddress;
+        descriptor = out;
+    } else return nil;
+    descriptor.usage = source.usage;
+    return descriptor;
+}
+
 static_assert(offsetof(MTLAccelerationStructureInstanceDescriptor, options) == 4 * adreno::instanceOptions &&
               offsetof(MTLAccelerationStructureInstanceDescriptor, mask) == 4 * adreno::instanceMask &&
               offsetof(MTLAccelerationStructureInstanceDescriptor, intersectionFunctionTableOffset) == 4 * adreno::instanceTableOffset &&
@@ -128,7 +229,21 @@ uint64_t Blueprint::address(id<MTLBuffer> buffer, NSUInteger offset) {
     return input->_address + offset;
 }
 
-Blueprint::Blueprint(MTLAccelerationStructureDescriptor *descriptor) {
+Blueprint::Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevice *device) {
+    if ([descriptor isKindOfClass:MTL4AccelerationStructureDescriptor.class]) {
+        [device prepareMetal4];
+        Ranges ranges{device->_everywhere};
+        if (!ranges.all) {
+            problem = @"no memory for Metal 4 acceleration structure inputs";
+            return;
+        }
+        descriptor = descriptorOf((MTL4AccelerationStructureDescriptor *)descriptor, ranges);
+        if (!descriptor) {
+            problem = @"a Metal 4 acceleration structure other than static triangles, boxes or instances";
+            return;
+        }
+        if (ranges.shortInput) missing = @"an acceleration structure input outside of its buffer range";
+    }
     const MTLAccelerationStructureUsage usage = descriptor.usage;
     // Turnip refits by building again. That would not fit in memory that only had to hold a compacted structure, so one that is to be
     // refitted says that it does not get any smaller.
@@ -276,7 +391,7 @@ Blueprint::Sizes Blueprint::sizes(AdrenoDevice *device) const {
 }
 
 MTLAccelerationStructureSizes sizesOf(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevice *device) {
-    const Blueprint blueprint(descriptor);
+    const Blueprint blueprint(descriptor, device);
     if (blueprint.problem) {
         logRefusal(blueprint.problem);
         return {};

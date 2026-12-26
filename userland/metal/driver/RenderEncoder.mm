@@ -50,6 +50,13 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
 
 }  // namespace
 
+// The GPU counts the bytes of the indices in 32 bits.
+static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkDeviceSize offset, VkIndexType type,
+                        VkDeviceSize length = VK_WHOLE_SIZE) {
+    const VkDeviceSize available = offset < index->_length ? index->_length - offset : 0;
+    vkCmdBindIndexBuffer2(commands, index->_buffer, offset, std::min<VkDeviceSize>({available, length, UINT32_MAX & ~3u}), type);
+}
+
 @implementation AdrenoRenderEncoder {
     AdrenoCommandBuffer *__unsafe_unretained _owner;
     AdrenoDevice *__unsafe_unretained _device;
@@ -165,7 +172,18 @@ VkIndexType indexType(MTLIndexType type) { return type == MTLIndexTypeUInt16 ? V
     [super endEncoding];
 }
 
+- (void)continuePassWithOptions:(MTL4RenderEncoderOptions)options {
+    _pass->keepBetweenEncoders(options & MTL4RenderEncoderOptionSuspending, options & MTL4RenderEncoderOptionResuming);
+}
+
 - (void)refuse:(SEL)method { [_owner fail:NSStringFromSelector(method)]; }
+- (void)takeArguments:(const StageArguments &)table atStages:(MTLRenderStages)stages {
+    if (stages & MTLRenderStageVertex) _vertex.takeBindings(table, *_upkeep);
+    if (stages & MTLRenderStageFragment) _fragment.takeBindings(table, *_upkeep);
+    if (stages & MTLRenderStageTile) _tile.takeBindings(table, *_upkeep);
+    if (stages & MTLRenderStageObject) _object.takeBindings(table, *_upkeep);
+    if (stages & MTLRenderStageMesh) _mesh.takeBindings(table, *_upkeep);
+}
 - (NSUInteger)getType { return 0; }                    // render, as the base class numbers its encoders
 
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index { _pass->setStoreAction(action, unsigned(index)); }
@@ -542,18 +560,21 @@ STAGE(Fragment, _fragment)
 - (void)bindVertexBuffers __attribute__((objc_direct)) {
     const VertexBuffers &wanted = _pipeline->_vertexBuffers;
     if (!wanted.used) return;
+    const VkBuffer everywhere = _device->_everywhere ? _device->_everywhere->_buffer : VK_NULL_HANDLE;
     VkBuffer handles[31] = {};
-    VkDeviceSize offsets[31] = {}, strides[31] = {};
+    VkDeviceSize offsets[31] = {}, sizes[31] = {}, strides[31] = {};
     forEachBit(wanted.used, [&](unsigned i) {
         const BoundBuffer &bound = _vertex.buffer(i);
         handles[i] = bound.handle;
         offsets[i] = bound.offset;
+        // The GPU counts a range in 32 bits, and what an argument table names by its address has no end.
+        sizes[i] = handles[i] && handles[i] == everywhere ? UINT32_MAX : VK_WHOLE_SIZE;
         strides[i] = wanted.dynamicStrides >> i & 1 ? bound.stride : wanted.strides[i];
         if (bound.memory) [self use:bound.memory by:UnitVertex written:false];
     });
     // The whole range at once: each call has the GPU load every buffer again.
     const uint32_t first = std::countr_zero(wanted.used);
-    vkCmdBindVertexBuffers2(_commands, first, std::bit_width(wanted.used) - first, handles + first, offsets + first, nullptr, strides + first);
+    vkCmdBindVertexBuffers2(_commands, first, std::bit_width(wanted.used) - first, handles + first, offsets + first, sizes + first, strides + first);
 }
 
 // Binds PIPELINE and the arguments of its fragment function.
@@ -685,11 +706,22 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
                 instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
+    [self drawIndexedPrimitives:type indexCount:count indexType:indices indexBuffer:(AdrenoBuffer *)buffer indexBufferOffset:offset
+              indexBufferLength:NSUIntegerMax instanceCount:instances baseVertex:baseVertex baseInstance:baseInstance];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type
+                   indexCount:(NSUInteger)count
+                    indexType:(MTLIndexType)indices
+                  indexBuffer:(AdrenoBuffer *)index
+            indexBufferOffset:(NSUInteger)offset
+            indexBufferLength:(NSUInteger)length
+                instanceCount:(NSUInteger)instances
+                   baseVertex:(NSInteger)baseVertex
+                 baseInstance:(NSUInteger)baseInstance {
     if (![self prepareToDraw:topologies[type]]) return;
-    AdrenoBuffer *index = (AdrenoBuffer *)buffer;
     if (type == lineLoop) {
-        const auto *bytes = (const uint8_t *)buffer.contents + offset;
-        if (!buffer.contents) return [_owner fail:@"a line loop whose indices the CPU cannot read"];
+        const auto *bytes = (const uint8_t *)index.contents + offset;
+        if (!index.contents) return [_owner fail:@"a line loop whose indices the CPU cannot read"];
         if (indices == MTLIndexTypeUInt32)
             return [self eachView:^{
                 drawLoop(_commands, *_upkeep, count, [&](NSUInteger i) { return ((const uint32_t *)bytes)[i]; }, instances, baseVertex, baseInstance);
@@ -702,7 +734,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
         }];
     }
     [self readBuffer:index by:UnitVertex];
-    vkCmdBindIndexBuffer(_commands, index->_buffer, offset, indexType(indices));
+    bindIndices(_commands, index, offset, indexType(indices), length);
     [self eachView:^{ vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), 0, int32_t(baseVertex), uint32_t(baseInstance)); }];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -737,12 +769,21 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
             indexBufferOffset:(NSUInteger)offset
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectOffset {
+    [self drawIndexedPrimitives:type indexType:indices indexBuffer:(AdrenoBuffer *)buffer indexBufferOffset:offset
+              indexBufferLength:NSUIntegerMax indirectBuffer:(AdrenoBuffer *)indirectBuffer indirectBufferOffset:indirectOffset];
+}
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type
+                    indexType:(MTLIndexType)indices
+                  indexBuffer:(AdrenoBuffer *)index
+            indexBufferOffset:(NSUInteger)offset
+            indexBufferLength:(NSUInteger)length
+               indirectBuffer:(AdrenoBuffer *)indirect
+         indirectBufferOffset:(NSUInteger)indirectOffset {
     static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
     if (![self prepareToDraw:topologies[type]]) return;
-    AdrenoBuffer *index = (AdrenoBuffer *)buffer, *indirect = (AdrenoBuffer *)indirectBuffer;
     [self readBuffer:index by:UnitVertex];
     [self readBuffer:indirect by:UnitCommand];
-    vkCmdBindIndexBuffer(_commands, index->_buffer, offset, indexType(indices));
+    bindIndices(_commands, index, offset, indexType(indices), length);
     [self eachView:^{ vkCmdDrawIndexedIndirect(_commands, indirect->_buffer, indirectOffset, 1, 0); }];
 }
 
@@ -758,7 +799,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     if (!buffer) return [self eachView:^{ vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance)); }];
     AdrenoBuffer *index = (AdrenoBuffer *)buffer;
     [self readBuffer:index by:UnitVertex];
-    vkCmdBindIndexBuffer(_commands, index->_buffer, offset, VK_INDEX_TYPE_UINT32);
+    bindIndices(_commands, index, offset, VK_INDEX_TYPE_UINT32);
     [self eachView:^{ vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance)); }];
 }
 // The function itself reads the indices, which its pipeline knows the width of.
@@ -1050,11 +1091,23 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     fitting = [fitting pipelineForThreadgroup:threads in:_owner];
     if (!fitting) return;
 
-    if (vkEndCommandBuffer(_commands) != VK_SUCCESS) [_owner failWithoutMemoryFor:@"commands"];
     _part->usedColors |= fitting->_usedColors;         // or the pass would leave them out
+    [self splitPass:^{ [self recordTile:fitting threads:threads region:region layer:layer]; }];
+}
+
+// Metal 4 can order object and mesh work after fragments in the same pass. This GPU launches those functions ahead of rendering,
+// so the draws that produce their inputs have to finish in a separate part, just as they do before a tile function.
+- (void)splitForBarrier {
+    if (!_part->draws) return;
+    if (_counting) return [_owner fail:@"a barrier that splits a visibility query"];
+    [self splitPass:nil];
+}
+
+- (void)splitPass:(void(NS_NOESCAPE ^)(void))between __attribute__((objc_direct)) {
+    if (vkEndCommandBuffer(_commands) != VK_SUCCESS) [_owner failWithoutMemoryFor:@"commands"];
     auto updates = std::exchange(_part->updates, {});  // which are for after the whole pass
     if (!_owner->_failure) _pass->split(_owner, _part);
-    if (!_owner->_failure) [self recordTile:fitting threads:threads region:region layer:layer];
+    if (between && !_owner->_failure) between();
 
     auto next = std::make_unique<PassPart>();
     next->accesses = _part->accesses;                  // what is resident is so until the encoder ends

@@ -48,6 +48,7 @@
 }
 
 - (void)refuse:(SEL)method { [_owner fail:NSStringFromSelector(method)]; }
+- (void)takeArguments:(const StageArguments &)table { _arguments.takeBindings(table, _owner->_upkeep); }
 - (NSUInteger)getType { return 1; }                    // compute, as the base class numbers its encoders
 - (MTLDispatchType)dispatchType { return _type; }
 

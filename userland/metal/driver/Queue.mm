@@ -117,9 +117,13 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
     };
     commandBuffer->_hazards.forEach(name);
     const auto nameResident = [&](AdrenoMemory *memory) { name(memory, false); };
-    for (AdrenoResidencySet *set : commandBuffer->_residencySets) [set forEachSurface:nameResident];
+    // GPU addresses do not retain allocations. Pin the exact set seen by this submission even if the client commits a new one.
+    const auto pin = [&](AdrenoResidencySet *set) {
+        commandBuffer->_upkeep.retain((id)[set allocationsVisitingSurfaces:nameResident]);
+    };
+    for (AdrenoResidencySet *set : commandBuffer->_residencySets) pin(set);
     @synchronized(_residencySets) {
-        for (AdrenoResidencySet *set in _residencySets) [set forEachSurface:nameResident];
+        for (AdrenoResidencySet *set in _residencySets) pin(set);
     }
 }
 
@@ -140,15 +144,16 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
 }
 
 // The point at which CHANGES are made, after all that has been submitted.
-- (adreno::EventPoint)change:(const std::vector<dispatch_block_t> &)changes __attribute__((objc_direct)) {
+- (adreno::EventPoint)change:(std::vector<dispatch_block_t>)changes __attribute__((objc_direct)) {
     if (!_mapper) {
         _mapped = adreno::makeEvent(_device->_gpu, 0);
+        if (!_mapped) return {};
         _mapper = dispatch_queue_create("Metal mappings", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     }
     const uint64_t before = _submitted, number = ++_changesAsked;
     dispatch_async(_mapper, ^{
-        adreno::wait(self->_device->_gpu, self->_queue, before, UINT64_MAX);
-        for (dispatch_block_t one : changes) one();
+        if (adreno::wait(self->_device->_gpu, self->_queue, before, UINT64_MAX))
+            for (dispatch_block_t one : changes) one();
         adreno::signal(self->_device->_gpu, self->_mapped, number);
     });
     return {_mapped, number};
@@ -207,7 +212,11 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
                     if (s) submitPart();
                     else submit();
                 }
-                if (!commandBuffer->_failure) batch.waits.push_back([self change:segment.changes]);
+                if (!commandBuffer->_failure) {
+                    const auto point = [self change:segment.changes];
+                    if (point.event) batch.waits.push_back(point);
+                    else [commandBuffer failWithoutMemoryFor:@"a sparse mapping event"];
+                }
             }
             if (!named) [self nameSurfacesOf:commandBuffer in:batch.surfaces];
             named = true;

@@ -14,7 +14,7 @@ mkdir -p "$B/res"
 cp formats.bin "$B/res"
 xcrun --sdk iphoneos clang -target arm64-apple-ios17.0 -Os -fobjc-arc -fmodules -fmodules-cache-path="$O/modules" -Wall -Wno-nullability \
   -Wno-missing-braces -Wno-unguarded-availability-new -o "$B/AetherMetalTests" main_ios.m gt.m core.m render.m new.m formats.m bench.m \
-  -framework UIKit -framework Foundation -framework Metal -weak_framework MetalFX -weak_framework MetalPerformanceShaders \
+  -framework UIKit -framework QuartzCore -framework Foundation -framework Metal -weak_framework MetalFX -weak_framework MetalPerformanceShaders \
   -weak_framework CoreImage -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework IOKit -framework IOSurface
 plutil -convert binary1 -o "$B/Info.plist" Info.plist
 plutil -remove CFBundleIcons "$B/Info.plist"

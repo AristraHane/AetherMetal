@@ -355,7 +355,9 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
     after.add(bit(UnitTransfer), bit(UnitTransfer));
     record(_commands, after);
     vkCmdCopyQueryPoolResults(_commands, samples->_queries, uint32_t(range.location), uint32_t(range.length), to->_buffer, offset, 8, VK_QUERY_RESULT_64_BIT);
-    const adreno::TimeRows rows = {.times = to->_address + offset, .zero = adreno::firstNanosecond(_owner->_device->_gpu)};
+    const adreno::TimeRows rows = {
+        .times = to->_address + offset, .invalid = samples->_invalid, .zero = adreno::firstNanosecond(_owner->_device->_gpu),
+    };
     Barrier before, done;
     before.add(bit(UnitTransfer), bit(UnitCompute));
     record(_commands, before);
@@ -387,6 +389,9 @@ REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUIn
 REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region color:(MTLClearColor)color)
 REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region color:(MTLClearColor)color
         pixelFormat:(MTLPixelFormat)format)
+REFUSED(getTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)level slice:(NSUInteger)slice
+                   resetCounters:(BOOL)reset countersBuffer:(id<MTLBuffer>)buffer countersBufferOffset:(NSUInteger)offset)
+REFUSED(resetTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)level slice:(NSUInteger)slice)
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
 REFUSED(copyFromTensor:(id)source sourceOrigin:(id)sourceOrigin sourceDimensions:(id)sourceDimensions toTensor:(id)destination
      destinationOrigin:(id)origin destinationDimensions:(id)dimensions)

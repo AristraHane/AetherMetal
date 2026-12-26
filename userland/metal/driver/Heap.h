@@ -6,7 +6,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class AdrenoTexture;
+@class AdrenoTexture, AdrenoHeap;
+
+// A copied mapping keeps the placement heap (and its range of the backing allocation) alive on its own.
+struct PlacementPage {
+    AdrenoHeap *heap;
+    uint32_t index;                                    // in units of the mapped resource's page size
+};
 
 // Tiles of a texture, within one level and one slice of its image.
 struct TileRegion {
@@ -23,6 +29,10 @@ NSUInteger sparseTileBytes(MTLSparsePageSize);
     std::atomic<uint64_t> _retainer;                   // as in AdrenoResource
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLHeapDescriptor *)descriptor;
+
+// One backing allocation per sparse address space on this kernel. Placement heaps take disjoint ranges of it.
++ (nullable AdrenoMemory *)placementMemoryOn:(AdrenoDevice *)device minimum:(NSUInteger)bytes;
+- (bool)canMap:(NSUInteger)count tilesOfSize:(NSUInteger)bytes at:(NSUInteger)offset;
 
 - (void)map:(bool)mapped tilesOf:(AdrenoTexture *)texture in:(const std::vector<TileRegion> &)regions;    // at once
 // Of the same sizes. A tile moves where there is none.

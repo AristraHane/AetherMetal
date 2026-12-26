@@ -9,6 +9,7 @@
 #import "RenderEncoder.h"
 #import "ResidencySet.h"
 
+#include <iterator>
 #include <algorithm>
 #include <mach/mach_time.h>
 #include <os/lock.h>
@@ -108,6 +109,26 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 // Nothing here is protected content's own, so what asks for its protection is drawn like the rest.
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)options {}
+
+- (void)takeWorkOf:(AdrenoCommandBuffer *)recorded {
+    auto &work = recorded->_segments;
+    if (!_segments.empty() && !work.empty() && !_segments.back().commands && _segments.back().signals.empty()) {
+        // What this one waits for already, it waits for in front of the work.
+        auto &waits = _segments.back().waits;
+        work.front().waits.insert(work.front().waits.begin(), waits.begin(), waits.end());
+        _segments.pop_back();
+    }
+    std::ranges::move(work, std::back_inserter(_segments));
+    work.clear();
+    _upkeep.absorb(std::move(recorded->_upkeep));
+    std::swap(_hazards, recorded->_hazards);
+    std::ranges::move(recorded->_residencySets, std::back_inserter(_residencySets));
+    recorded->_residencySets.clear();
+    recorded->_updatedFences.clear();
+    std::swap(_meshMemory, recorded->_meshMemory);
+    std::swap(_times, recorded->_times);
+    if (recorded->_failure) _failure = _failure ?: recorded->_failure;
+}
 
 - (void)close {
     VkCommandBuffer last = VK_NULL_HANDLE;

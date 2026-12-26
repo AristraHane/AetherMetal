@@ -17,7 +17,7 @@ constexpr MTLGPUFamily families[] = {
     MTLGPUFamilyApple5, MTLGPUFamilyApple6, MTLGPUFamilyApple7,
     MTLGPUFamily(2001) /* Mac1 */, MTLGPUFamilyMac2,
     MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3,
-    MTLGPUFamilyMetal3,
+    MTLGPUFamilyMetal3, MTLGPUFamilyMetal4,
 };
 
 // The Mac family's limits, which the base class has under this number, with the GPU's own in place of a discrete GPU's.
@@ -67,6 +67,16 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 
 - (BOOL)supportsFamily:(MTLGPUFamily)family { return std::ranges::find(families, family) != std::end(families); }
 
+- (BOOL)supportsMTL4CommandQueue { return YES; }
+- (BOOL)supportsMTL4CommandAllocator { return YES; }
+- (BOOL)supportsMTL4ComputeCommandEncoder { return YES; }
+- (BOOL)supportsMTL4RenderCommandEncoder { return YES; }
+- (BOOL)supportsMTL4Compiler { return YES; }
+- (BOOL)supportsMTL4Counters { return YES; }
+- (BOOL)supportsMTL4PSOSpecialization { return NO; }
+- (BOOL)supportsMTL4LateBoundRenderTargets { return NO; }
+- (BOOL)supportsMTL4PlacementSparse { return self.supportsPlacementSparse; }
+
 - (BOOL)supportsFeatureSet:(NSUInteger)set {
     // MTLFeatureSet_iOS_GPUFamily1_v1 to iOS_GPUFamily5_v1 are Apple families at a system version; 10000 up are the Mac's.
     static constexpr uint8_t apple[] = {1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5};
@@ -89,7 +99,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsSparseTextures { return adreno::canBind(_gpu); }
 - (BOOL)supportsSparseHeaps { return adreno::canBind(_gpu); }
 - (BOOL)supportsSparseDepthAttachments { return NO; }
-- (BOOL)supportsPlacementSparse { return NO; }
+- (BOOL)supportsPlacementSparse { return adreno::canBind(_gpu); }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)count { return count >= 1 && count <= self.maxRasterizationRateLayerCount; }
 - (NSUInteger)maxRasterizationRateLayerCount { return 2; }
 - (BOOL)supportsVariableRateRasterization { return YES; }

@@ -8,13 +8,18 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class AdrenoBuffer, AdrenoMemory, AdrenoQueue;
+@class AdrenoBuffer, AdrenoMemory, AdrenoQueue, AdrenoTexture;
 
 // The one Metal device of a process.
 @interface AdrenoDevice : _MTLDevice <MTLDeviceSPI> {
 @public
     adreno::Device *_gpu;
     std::atomic<uint64_t> _allocatedBytes;
+    NSMapTable<NSNumber *, AdrenoTexture *> *_textureIDs; // weak values, for IDs handed to a client
+    __weak AdrenoMemory *_placementMemory;             // only while a placement sparse heap or resource exists
+    dispatch_once_t _metal4;                           // the two below, once Metal 4 is asked for
+    AdrenoBuffer *_everywhere;
+    AdrenoQueue *_recorder;                            // of the command buffers that are encoded before they have a queue; it submits none
 }
 - (MTLCompiler *)compiler;
 - (nullable instancetype)initWithAccelerator:(io_service_t)accelerator;
@@ -40,6 +45,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Capabilities.mm: every answer about what the device can do.
 @interface AdrenoDevice (Capabilities)
+@end
+
+@interface AdrenoDevice (Metal4)
+- (void)prepareMetal4 __attribute__((objc_direct));
 @end
 
 // Compiler.mm: how functions get compiled.

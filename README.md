@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # AetherMetal
 
-**A native Metal driver for Qualcomm Adreno GPUs on iOS, built on Mesa's Turnip — Metal 3, GPU families up to Apple7, with ray tracing, mesh shaders and tile shaders.**
+**A native Metal driver for Qualcomm Adreno GPUs on iOS, built on Mesa's Turnip — Metal 3, selected Metal 4 APIs and GPU families through Apple7, with ray tracing, mesh shaders and tile shaders.**
 
 [中文](README.zh-CN.md) · [Features](docs/FEATURES.md) · [Building](docs/BUILDING.md) · [Testing](docs/TESTING.md) · [Porting](docs/PORTING.md) · [Upstream's design document](docs/upstream/METAL.en.md)
 
@@ -21,7 +21,8 @@ Upstream at v0.15.0 (commit `99d7077`), and this repository:
 | --- | --- | --- |
 | System | macOS 27 | iOS 27 (arm64e) |
 | GPU | Adreno 830 (Snapdragon 8 Elite) | Adreno 840 (Snapdragon 8 Elite Gen 5, SM8850) |
-| GPU families | Apple 1–3, Mac 1–2, Common 1–3 | **Apple 1–7, Mac 1–2, Common 1–3, Metal 3** |
+| GPU families | Apple 1–3, Mac 1–2, Common 1–3 | **Apple 1–7, Mac 1–2, Common 1–3, Metal 3 and Metal 4** |
+| Metal 4 APIs | – | command queues, argument tables, compute and render passes, compiler, timestamps and placement sparse resources |
 | Ray tracing | – | acceleration structures, intersection functions, ray queries, bounding boxes, refit, compaction |
 | Mesh shaders | – | object and mesh functions, indirect draws |
 | Tile shaders, imageblocks, raster order groups | programmable blending only | yes |
@@ -37,14 +38,15 @@ Upstream at v0.15.0 (commit `99d7077`), and this repository:
 
 Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on a self-built XNU kernel:
 
-- **102 of 105 graphics tests pass** and none fails; three are unsupported and say so (8× MSAA, two Metal 4 tests). The tests are in [`tests/app`](tests/app) and run on Apple's own driver as well, which is how we know what the right answer is.
+- **114 of 115 graphics tests passed** with the driver bundled in [`tests/app`](tests/app). There were no failures. Only 8× MSAA was unsupported.
+- All 12 [Metal 4 tests](docs/TESTING.md#metal-4) passed, including presentation through `CAMetalLayer` on iOS. These results cover one device and a subset of the API.
 - **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)
 - The whole system runs on the driver: home screen, Control Center, Camera, Photos, Maps, Safari, video.
 - Single precision reaches 1,074 GFLOPS, half precision 3,513; 1,775 M triangles/s; 42.9 Gpixel/s of fill, blended or not.
 
 What it is **not**:
 
-- **No Metal 4 yet.** The queries answer no. It is being worked on.
+- **Metal 4 support is partial.** The driver reports the family. [Unsupported APIs](docs/FEATURES.md#metal-4) include machine learning pipelines, tensor operations and Metal 4 archives.
 - **No Apple8 or later.** Those families include lossy texture compression, which this GPU does not have.
 - **One device, one system version.** Nothing here has been tried on another phone, and the Adreno 830 that upstream supports has not been tested with these changes.
 - Submitting a job and waiting for it takes 0.19 to 0.25 ms, more than it should.

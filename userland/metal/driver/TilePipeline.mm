@@ -9,7 +9,18 @@
 
 @implementation AdrenoDevice (TilePipelines)
 
-// Metal's base class refuses these two; a driver hands them to the compiler.
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    return [self newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:error];
+}
+- (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
+                              completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
+    [self newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone
+        completionHandler:^(id<MTLRenderPipelineState> pipeline, MTLRenderPipelineReflection *reflection, NSError *error) {
+            handler(pipeline, error);
+        }];
+}
+
+// Metal's base class refuses these two. A driver hands them to the compiler.
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
                                                                options:(MTLPipelineOption)options
                                                             reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection

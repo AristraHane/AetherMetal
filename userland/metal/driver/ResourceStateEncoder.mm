@@ -28,8 +28,8 @@
 // The texture that has the tiles; nil, and the command buffer fails, for one that has none.
 - (AdrenoTexture *)sparse:(id<MTLTexture>)texture __attribute__((objc_direct)) {
     AdrenoTexture *owner = ((AdrenoTexture *)texture).imageOwner;
-    if (!owner->_sparse) {
-        [_owner fail:@"a mapping of tiles of a texture that is not sparse"];
+    if (!owner->_sparse || owner->_sparse->placementBytes) {
+        [_owner fail:@"a resource-state mapping needs a texture from a sparse heap"];
         return nil;
     }
     _owner->_upkeep.retain(owner);

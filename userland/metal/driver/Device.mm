@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Device.h"
+#include <bit>
 #import "AccelerationStructure.h"
 #import "ArgumentBuffer.h"
 #import "Buffer.h"
@@ -90,6 +91,7 @@ void startThread(const char *name, std::function<void()> run) {
     if (!(self = [super init]) || !(_gpu = adreno::open(accelerator)) || !(_queue = adreno::makeQueue(_gpu))) return nil;
     if (!(_compiler = [self newCompilerWithFlags:shader::serviceFlags])) return nil;
     _surfaces = [NSMapTable strongToWeakObjectsMapTable];
+    _textureIDs = [NSMapTable strongToWeakObjectsMapTable];
     _queues = [NSHashTable weakObjectsHashTable];
     _noMemory = [AdrenoMemory noneYetOn:self];
     IOObjectRetain(accelerator);
@@ -188,6 +190,9 @@ void startThread(const char *name, std::function<void()> run) {
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     return [[AdrenoBuffer alloc] initWithDevice:self length:length options:options];
 }
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options placementSparsePageSize:(MTLSparsePageSize)page {
+    return [[AdrenoBuffer alloc] initWithDevice:self length:length options:options placementSparsePageSize:page];
+}
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
     AdrenoBuffer *buffer = [[AdrenoBuffer alloc] initWithDevice:self length:length options:options];
     if (!buffer.contents) return nil;
@@ -208,6 +213,12 @@ void startThread(const char *name, std::function<void()> run) {
 // ---- textures
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
+    if (MTLSparsePageSize page = descriptor.placementSparsePageSize) {
+        if (descriptor.storageMode != MTLStorageModePrivate || page < MTLSparsePageSize16 || page > MTLSparsePageSize256) return nil;
+        AdrenoMemory *backing = [AdrenoHeap placementMemoryOn:self minimum:0];
+        return backing ? [[AdrenoTexture alloc] initInSparseHeap:nil device:self memory:backing
+                                                      tileBytes:sparseTileBytes(page) descriptor:descriptor] : nil;
+    }
     if (descriptor.textureType != MTLTextureTypeTextureBuffer) return [[AdrenoTexture alloc] initWithDevice:self descriptor:descriptor];
     const NSUInteger bytes = descriptor.width * format::info(descriptor.pixelFormat).blockBytes;
     return [[self newBufferWithLength:bytes options:descriptor.resourceOptions] newTextureWithDescriptor:descriptor offset:0 bytesPerRow:bytes];
@@ -258,6 +269,7 @@ void startThread(const char *name, std::function<void()> run) {
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor { return [[AdrenoHeap alloc] initWithDevice:self descriptor:descriptor]; }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    if (!length || length > _gpu->limits.maxBufferBytes || length > NSUIntegerMax - (bufferAlignment - 1)) return {};
     return {(length + bufferAlignment - 1) / bufferAlignment * bufferAlignment, bufferAlignment};
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor {
@@ -341,8 +353,13 @@ void startThread(const char *name, std::function<void()> run) {
     std::call_once(_openGL, [self] { self->_openGLCompiler = [self newCompilerWithFlags:shader::openGLServiceFlags]; });
     return [_openGLCompiler newRenderPipelineStateWithDescriptor:descriptor options:options reflection:reflection error:error completionHandler:nil];
 }
-- (uint64_t)pipelineFlagsWithVertexVariant:(AdrenoFunctionVariant *)vertex fragmentVariant:(AdrenoFunctionVariant *)fragment {
-    return (vertex ? vertex->_compiled.flags : 0) | (fragment ? fragment->_compiled.flags : 0);
+// Metal declares this word as eleven one-bit fields followed by the remaining 53 bits.
+typedef struct {
+    uint64_t a:1, b:1, c:1, d:1, e:1, f:1, g:1, h:1, i:1, j:1, k:1, reserved:53;
+} VariantFlags;
+- (VariantFlags)pipelineFlagsWithVertexVariant:(AdrenoFunctionVariant *)vertex fragmentVariant:(AdrenoFunctionVariant *)fragment {
+    const uint64_t flags = (vertex ? vertex->_compiled.flags : 0) | (fragment ? fragment->_compiled.flags : 0);
+    return std::bit_cast<VariantFlags>(flags);
 }
 - (id)newGLDrawable { return [[AdrenoGLDrawable alloc] initWithDevice:self]; }
 - (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)window {
@@ -374,6 +391,7 @@ void startThread(const char *name, std::function<void()> run) {
     return [self newAccelerationStructureWithSize:sizesOf(descriptor, self).accelerationStructureSize];
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+    if (buffer.sparseBufferTier != MTLBufferSparseTierNone) return nil;
     return [[AdrenoAccelerationStructure alloc] initOverBuffer:(AdrenoBuffer *)buffer offset:offset];
 }
 - (id<MTLAccelerationStructure>)newAccelerationStructureWithBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset resourceIndex:(NSUInteger)index {

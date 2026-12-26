@@ -4,34 +4,54 @@
 
 ## The test application
 
-`tests/app` is one set of 105 graphics tests and a few measurements. Each test draws or computes something, reads it back and compares it
-with what the CPU says it must be. The same tests run in two ways:
+`tests/app` contains 115 graphics tests for iOS, plus benchmarks. The tests check results such as buffer contents, pixels, timestamps
+and callbacks. Most can also run on a Mac with Apple's driver.
 
-**On the Mac, by Apple's driver.** This shows whether a test is right, before asking whether the driver is:
+**On a Mac**, build the command line tool and give it the names of tests or groups to run.
 
 ```bash
 mkdir -p build/mac && tests/app/cli.sh build/mac
-build/mac/metaltests build/mac/res                   # everything
+build/mac/metaltests build/mac/res                   # everything, including benchmarks
 build/mac/metaltests build/mac/res ray.query tile    # some
+MTL_DEBUG_LAYER=1 build/mac/metaltests build/mac/res metal4.
 ```
 
-**On the device.** `turnip` puts the driver just built into the application, which then uses that one and not the system's. A driver that
-fails then takes down only this application, not the window server:
+**On the device**, the `turnip` option bundles the driver with the application. Check the `own driver` line at startup to confirm it loaded.
 
 ```bash
 mkdir -p build/app && tests/app/build.sh build/app turnip     # build/app/tests.ipa
 ```
 
-The application writes its results to standard error, one line for each test, starting with `GPUT`. A test passes, fails, or is *unsupported*,
-which means that the driver said so when asked.
+The application runs all tests except benchmarks by default. Pass `metal4.` as a launch argument or put it in
+`Documents/tests.txt` to run that group. Each result on standard error starts with `GPUT` and reports `PASS`, `FAIL` or `UNSUPPORTED`.
 
 ### Results
 
-Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1:
+| Run | Passed | Failed | Unsupported |
+| --- | ---: | ---: | --- |
+| Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 114 | 0 | 1 (`msaa.8x`) |
+| Metal 4 only, included in the iOS row above | 12 | 0 | 0 |
+| Metal 4 only, Mac with Apple's driver and `MTL_DEBUG_LAYER=1` | 11 | 0 | 0 |
 
-```
-102 pass, 0 fail, 3 unsupported: msaa.8x, metal4.compute, metal4.render
-```
+These are results on specific hardware. They do not establish full Metal 4 conformance.
+
+### Metal 4
+
+| Test | What it checks |
+| --- | --- |
+| `metal4.compute`, `metal4.indirect` | Argument table updates, barriers, copies, asynchronous function specialisation and indirect dispatch |
+| `metal4.render`, `metal4.depth` | Pixel readback after a queue barrier, dynamic vertex strides, indirect indexed draws and depth occlusion |
+| `metal4.resume` | A pass split across two command buffers in one submission, texture and sampler IDs, render timestamps |
+| `metal4.mesh`, `metal4.tile` | Direct and indirect mesh draws with an object shader, a tile shader between draws |
+| `metal4.ray` | Triangle and instance acceleration structures, compacted size and ray hits |
+| `metal4.compiler` | Static and binary linking, an asynchronous error and the blended pixel after colour attachment specialisation |
+| `metal4.counters` | Events, allocator reset, partial invalidation and matching CPU and GPU timestamp resolves |
+| `metal4.sparse` | Nonzero heap offsets, 16 KiB buffer and texture aliases, a tile mapping copied from `(1,0)` to `(0,1)` and zero reads after unmapping |
+| `metal4.drawable` | iOS only. A foreground `CAMetalLayer` provides a drawable for BGRA pixel readback and a presentation callback |
+
+With the bundled driver, `metal4.counters` also tries to resolve three timestamps into space for one. It checks for an error
+in the commit feedback and verifies that the buffer is unchanged. The Mac skips this invalid input because API validation can
+abort the process.
 
 ## Tests without a GPU
 
@@ -52,6 +72,6 @@ changes made here**: they expect a macOS device or a Linux host. What they say a
 
 ## Not tested
 
-- Any device but one.
-- Vertex amplification with offsets to other render targets, moving mappings between sparse textures.
+- AetherMetal on a second device.
+- Vertex amplification with offsets to other render targets and the Metal 3 operation that moves sparse texture mappings.
 - The capabilities above for long times, under memory pressure, or with games.

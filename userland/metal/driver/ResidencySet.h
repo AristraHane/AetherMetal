@@ -9,7 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 // reader, and the display, would wait for the newest submission.
 @interface AdrenoResidencySet : _MTLObjectWithLabel <MTLResidencySet>
 - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLResidencySetDescriptor *)descriptor;
-- (void)forEachSurface:(NS_NOESCAPE void (^)(AdrenoMemory *memory))visit;
+- (NSSet<id<MTLAllocation>> *)allocationsVisitingSurfaces:(NS_NOESCAPE void (^)(AdrenoMemory *memory))visit;
 @end
 
 NS_ASSUME_NONNULL_END
