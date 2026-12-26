@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # AetherMetal
 
-**高通 Adreno GPU 在 iOS 上的原生 Metal 驱动，基于 Mesa Turnip。支持 Metal 3 和部分 Metal 4 接口，GPU 家族到 Apple7，带光线追踪、网格着色器和 Tile 着色器。**
+**AetherMetal 是基于 Mesa Turnip 的 iOS 原生 Metal 驱动，面向高通 Adreno GPU。支持 Metal 3 和 Metal 4，GPU 家族最高支持 Apple7，提供光线追踪、网格着色器和 Tile 着色器。**
 
 [English](README.md) · [功能](docs/FEATURES.md) · [构建](docs/BUILDING.md) · [测试](docs/TESTING.md) · [移植](docs/PORTING.md) · [上游设计文档](docs/upstream/METAL.md)
 
@@ -45,12 +45,12 @@
 - 整个系统都跑在这个驱动上：桌面、控制中心、相机、照片、地图、Safari、视频。
 - 单精度 1,074 GFLOPS，半精度 3,513 GFLOPS；三角形 17.75 亿/秒；填充 429 亿像素/秒，开不开混合都一样。
 
-目前**做不到**的：
+### 已知限制
 
-- **Metal 4 仍有[功能限制](docs/FEATURES.md#metal-4)**，包括硬件性能采样和条件式 Tile 调度。机器学习已验证三个固定形状的小型网络。
+- [**Metal 4**](docs/FEATURES.md#metal-4) 暂不支持硬件性能采样和条件式 Tile 调度。机器学习测试覆盖三个固定形状的小型网络。
 - **最高声明 Apple7**。有损纹理压缩尚不可用。[8× MSAA](docs/FEATURES.md#8-msaa-on-adreno-840) 已在每像素不超过 64 位的多种格式上通过测试，[示例着色器](tests/app/shaders/split8.metal) 可把 RGBA32Float 或 RGBA32Uint 拆到两个 RG32 附件。需要应用显式使用这种布局，单张 128 位附件暂不支持 8×。
 - **只在一台设备、一个系统版本上验证过**。上游支持的 Adreno 830 没有用这些改动测试过。
-- 提交一个任务并等待完成要 0.19～0.25 毫秒，偏慢。
+- [256 字节缓冲区测试](docs/FEATURES.md#measured)每轮耗时 0.19～0.25 毫秒，包含分配缓冲区、编码、提交和等待完成回调。
 - 没有和 iPhone 做过对比；上面的数字只说明驱动能跑到多少，不代表排名。
 
 ## 工作原理

@@ -149,9 +149,13 @@ Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, by `bench.*` of the test applica
 | Fill, opaque / blended / textured and blended | 42.9 / 42.9 / 42.5 Gpixel/s |
 | Memory, four access patterns | 12 to 26 GB/s |
 | Clearing pass | 0.036 ms |
-| Submitting an empty job and waiting for it | 0.19–0.25 ms |
+| 256-byte buffer allocation, fill and wait for completion | 0.19–0.25 ms |
 | New render pipeline, not cached | 12.9 ms |
 | Rays, 50,000 small triangles, a compute function | 114 million per second |
 | Building that acceleration structure, normal / fast build | 4.7 / 2.3 ms |
+
+The host timing in [`bench.passes`](../tests/app/bench.m) includes creating a command buffer, allocating and
+zeroing a shared buffer, encoding a 256-byte fill, submitting it and waiting for the completion handler.
+It estimates the mean by dividing 500 ms by the number of iterations completed in that interval.
 
 Upstream's numbers in [upstream's documents](upstream/METAL.en.md) come from another GPU and system. Do not compare the two.

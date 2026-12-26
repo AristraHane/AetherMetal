@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # AetherMetal
 
-**A native Metal driver for Qualcomm Adreno GPUs on iOS, built on Mesa's Turnip — Metal 3, selected Metal 4 APIs and GPU families through Apple7, with ray tracing, mesh shaders and tile shaders.**
+**AetherMetal is a native Metal driver for Qualcomm Adreno GPUs on iOS, built on Mesa's Turnip. It supports Metal 3 and Metal 4, GPU families through Apple7, ray tracing, mesh shaders and tile shaders.**
 
 [中文](README.zh-CN.md) · [Features](docs/FEATURES.md) · [Building](docs/BUILDING.md) · [Testing](docs/TESTING.md) · [Porting](docs/PORTING.md) · [Upstream's design document](docs/upstream/METAL.en.md)
 
@@ -45,12 +45,12 @@ Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on 
 - The whole system runs on the driver: home screen, Control Center, Camera, Photos, Maps, Safari, video.
 - Single precision reaches 1,074 GFLOPS, half precision 3,513; 1,775 M triangles/s; 42.9 Gpixel/s of fill, blended or not.
 
-What it is **not**:
+### Known limits
 
-- **Metal 4 coverage is partial.** [Current limits](docs/FEATURES.md#metal-4) include hardware performance sampling and conditional tile dispatch. ML tests cover three small networks with fixed shapes.
+- The driver does not yet support hardware performance sampling or conditional tile dispatch in [**Metal 4**](docs/FEATURES.md#metal-4). ML tests cover three small networks with fixed shapes.
 - **Apple7 is the highest Apple family reported.** Lossy texture compression is unavailable. [8× MSAA](docs/FEATURES.md#8-msaa-on-adreno-840) works on tested formats up to 64 bits per pixel. A [sample shader](tests/app/shaders/split8.metal) splits RGBA32Float or RGBA32Uint across two RG32 attachments. Applications must opt into that layout. A single 128-bit attachment at 8× is unsupported.
 - **One device, one system version.** Nothing here has been tried on another phone, and the Adreno 830 that upstream supports has not been tested with these changes.
-- Submitting a job and waiting for it takes 0.19 to 0.25 ms, more than it should.
+- The [256-byte buffer benchmark](docs/FEATURES.md#measured) took 0.19–0.25 ms per iteration, including allocation, encoding, submission and the completion callback.
 - We have no comparison with an iPhone; the numbers above say what the driver reaches, not how it ranks.
 
 ## How it works
