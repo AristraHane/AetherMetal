@@ -177,10 +177,10 @@ void freeEvent(Device *, Event *);
 struct EventPoint { Event *event; uint64_t value; };
 struct SurfaceUse { VkDeviceMemory surface; bool written; };
 
-// Submits on the calling thread and returns the queue's value once this work is done, or zero when the kernel refused it. Without
-// command buffers the work is done as soon as its waits are.
-uint64_t submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
-                std::span<const EventPoint> signals);
+// True if the whole submission was accepted. Advance THROUGH to the last accepted job even if a later job was refused.
+// Leave it unchanged when nothing reached the GPU. Without commands, the work is done as soon as its waits are.
+bool submit(Device *, Queue *, std::span<const VkCommandBuffer>, std::span<const SurfaceUse>, std::span<const EventPoint> waits,
+            std::span<const EventPoint> signals, uint64_t &through);
 
 uint64_t completed(const Queue *);                     // read from memory, no system call
 uint64_t newestFault(const Queue *);                   // the newest value whose work hung or faulted

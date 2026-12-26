@@ -51,8 +51,8 @@ static std::vector<GpuPoint> points(std::span<const EventPoint> events) {
     return result;
 }
 
-uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
-                std::span<const EventPoint> waits, std::span<const EventPoint> signals) {
+bool submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> commands, std::span<const SurfaceUse> surfaces,
+            std::span<const EventPoint> waits, std::span<const EventPoint> signals, uint64_t &through) {
     std::vector<GpuSurfaceUse> uses;
     for (const SurfaceUse &use : surfaces)
         uses.push_back({.bo = tu_darwin_handle(tu_device_memory_from_handle(use.surface)->bo),
@@ -71,9 +71,11 @@ uint64_t submit(Device *d, Queue *queue, std::span<const VkCommandBuffer> comman
     queue->signals = signalled;
     queue->value = 0;
     const bool accepted = queue->tu.vk.driver_submit(&queue->tu.vk, &job) == VK_SUCCESS;
-    if (queue->value)                                  // the first jobs of a refused submission may be running
+    if (queue->value) {                                // the first jobs of a refused submission may be running
+        through = queue->value;
         state(d).jobs.add(queue, queue->value);
-    return accepted ? queue->value : 0;
+    }
+    return accepted && queue->value;
 }
 
 uint64_t completed(const Queue *queue) { return kernel::slot(queue->kernel.value_slot); }

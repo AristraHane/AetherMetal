@@ -301,6 +301,21 @@ T(builds) { // acceleration structures of many sizes; a build that never ends sh
     SAY(@"ms:%@", times);
     return GT_PASS;
 }
-const GTest gt_bench[] = {{"bench.builds", builds},       {"bench.flops", flops_all}, {"bench.bandwidth", bandwidth},
-                          {"bench.triangles", triangles}, {"bench.fill", fill},       {"bench.passes", passes},
-                          {"bench.pipelines", pipelines}, {"bench.rays", rays},       {0}};
+#include "bench_submit.inc"
+
+const GTest gt_bench[] = {{"bench.builds", builds},
+                          {"bench.flops", flops_all},
+                          {"bench.bandwidth", bandwidth},
+                          {"bench.triangles", triangles},
+                          {"bench.fill", fill},
+                          {"bench.passes", passes},
+                          {"bench.pipelines", pipelines},
+                          {"bench.rays", rays},
+                          {"bench.submit.empty.cb", submit_empty_cb},
+                          {"bench.submit.empty.wait", submit_empty_wait},
+                          {"bench.submit.reuse.cb", submit_reuse_cb},
+                          {"bench.submit.reuse.wait", submit_reuse_wait},
+                          {"bench.submit.alloc.cb", submit_alloc_cb},
+                          {"bench.submit.alloc.wait", submit_alloc_wait},
+                          {"bench.submit.metal4", submit_metal4},
+                          {0}};

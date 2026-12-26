@@ -25,6 +25,53 @@ mkdir -p build/app && tests/app/build.sh build/app turnip     # build/app/tests.
 The application runs all tests except benchmarks by default. Pass `metal4.` as a launch argument or put it in
 `Documents/tests.txt` to run that group. Each result on standard error starts with `GPUT` and reports `PASS`, `FAIL` or `UNSUPPORTED`.
 
+### Submission latency
+
+Select `bench.submit.` for seven short tests. Each warms up for 32 iterations and measures 256 individual round trips.
+The first six pair an empty command buffer, a fill of a reused 256-byte buffer and a fill of a newly allocated and
+zeroed buffer with both a completion callback and `waitUntilCompleted`. The seventh uses a Metal 4 allocator,
+command buffer and resident target across repeated commits with feedback. Every fill is checked after completion.
+
+Each field gives p50/p95/p99 in microseconds. Total elapsed time includes encoding, callback setup, commit and the
+remaining wait. The wake field overlaps that wait and measures the interval between handler entry and the caller's
+observation of completion. The GPU field counts valid timestamp pairs only. Missing pairs have no CPU fallback.
+Compare matching cases at similar device temperatures. These measurements do not include display presentation.
+The older `bench.passes` measurement remains available for historical comparisons.
+
+The completion thread sleeps on a condition variable until a command buffer has actually been submitted.
+It waits for that buffer's final timeline value and drains completed handlers in order. An explicit waiter
+that sees an incomplete value checks the ring once with an expired deadline, then uses the regular wait
+if work is still pending. Idle queues and shutdown need no synthetic GPU submission.
+
+`tests/host.sh` exercises idle shutdown, interrupted waits, rejected work, multi-job buffers, device loss
+and a client waiting concurrently with the completion thread. It also checks that only an explicit waiter
+requests a single nonblocking update when the shared timeline lags the ring.
+
+When the backend accepts only the first jobs from a command buffer, the driver retains their
+resources through the last accepted timeline value. A separate failure injection test exercised
+42 ways of splitting and failing submissions. None released accepted work early.
+
+#### Warm submission results
+
+One Adreno 840 device ran five rounds per driver. In order, the rounds used B, A, A, B, A, B, B, A, A, B.
+A was the earlier completion loop. B used the updated queue and explicit wait path. Each cell is
+the median of the five per-round percentiles in microseconds. These runs predate the separate
+partial-submission error handling change.
+
+| Work and completion method | A p50 | B p50 | A p95 | B p95 | A p99 | B p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty, callback | 53.13 | 28.02 | 72.55 | 45.52 | 98.85 | 50.31 |
+| Empty, wait | 36.77 | 13.54 | 51.72 | 16.04 | 60.26 | 22.97 |
+| Reused buffer, callback | 52.66 | 30.62 | 297.45 | 77.08 | 339.53 | 90.47 |
+| Reused buffer, wait | 41.04 | 23.02 | 74.17 | 45.89 | 103.23 | 53.28 |
+| New buffer, callback | 55.21 | 30.99 | 298.33 | 78.65 | 1964.48 | 90.57 |
+| New buffer, wait | 41.61 | 21.15 | 71.77 | 37.34 | 102.24 | 51.77 |
+| Metal 4, feedback | 66.67 | 33.91 | 304.17 | 89.48 | 1935.00 | 97.24 |
+
+For cases with GPU timestamps, median GPU work stayed at 0.94 µs. Some explicit waits
+were slower on a cold start. These timings measure short submissions and cannot predict
+game frame rates or compute benchmark scores.
+
 ### Results
 
 | Run | Passed | Failed | Unsupported |

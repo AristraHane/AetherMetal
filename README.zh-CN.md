@@ -50,6 +50,7 @@
 - [**Metal 4**](docs/FEATURES.md#metal-4) 暂不支持硬件性能采样和条件式 Tile 调度。机器学习测试覆盖三个固定形状的小型网络。
 - **最高声明 Apple7**。有损纹理压缩尚不可用。[8× MSAA](docs/FEATURES.md#8-msaa-on-adreno-840) 已在每像素不超过 64 位的多种格式上通过测试，[示例着色器](tests/app/shaders/split8.metal) 可把 RGBA32Float 或 RGBA32Uint 拆到两个 RG32 附件。需要应用显式使用这种布局，单张 128 位附件暂不支持 8×。
 - **只在一台设备、一个系统版本上验证过**。上游支持的 Adreno 830 没有用这些改动测试过。
+- 在 Adreno 840 的同机热态对照中，[Metal 4 命令提交至收到回调](docs/TESTING.md#submission-latency)的往返耗时从 66.67 微秒降至 **33.91 微秒**，计时包含编码和回调处理。
 - [256 字节缓冲区测试](docs/FEATURES.md#measured)每轮耗时 0.19～0.25 毫秒，包含分配缓冲区、编码、提交和等待完成回调。
 - 没有和 iPhone 做过对比；上面的数字只说明驱动能跑到多少，不代表排名。
 

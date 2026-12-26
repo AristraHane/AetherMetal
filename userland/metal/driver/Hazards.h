@@ -61,7 +61,9 @@ public:
         const uint64_t place = memory->_place.load(std::memory_order_relaxed);
         return place >> indexBits == _serial ? _entries[place & maxIndex].state : find(memory);
     }
-    bool contains(const Memory *memory) const { return !_index.empty() && _index[slotOf(memory)]; }
+    bool contains(const Memory *memory) const {
+        return _index.empty() ? smallIndex(memory) < _entries.size() : _index[slotOf(memory)] != 0;
+    }
     const std::vector<Entry> &entries() const { return _entries; }
     void clear() {
         _entries.clear();
@@ -70,6 +72,14 @@ public:
     }
 
 private:
+    // A fill, copy, or simple render pass often touches only one or two allocations. Avoid the hash table
+    // and repeated growth of the entries vector in this case. The cached place still wins on repeat accesses.
+    static constexpr size_t small = 4;
+    size_t smallIndex(const Memory *memory) const {
+        size_t i = 0;
+        while (i < _entries.size() && _entries[i].memory != memory) ++i;
+        return i;
+    }
     static constexpr unsigned indexBits = 24;          // which leaves the serial enough to never come round
     static constexpr uint64_t maxIndex = (uint64_t(1) << indexBits) - 1;
     size_t home(const Memory *memory) const {
@@ -84,6 +94,17 @@ private:
     }
 
     State &find(Memory *memory) {
+        if (_index.empty()) {
+            const size_t i = smallIndex(memory);
+            if (i < small) {
+                if (i == _entries.size()) {
+                    if (_entries.empty()) _entries.reserve(small);
+                    _entries.push_back({memory, {}});
+                }
+                memory->_place.store(_serial << indexBits | i, std::memory_order_relaxed);
+                return _entries[i].state;
+            }
+        }
         if (_index.size() < 2 * (_entries.size() + 1)) {
             _index.assign(std::max<size_t>(64, 2 * _index.size()), 0);
             for (uint32_t i = 0; i < _entries.size(); i++) {

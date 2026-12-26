@@ -346,7 +346,12 @@ static id<MTLDevice> own_device(void) {
 BOOL gt_start(NSString *res) {
     gRes = res;
     gLibs = [NSMutableDictionary new];
-    gDev = own_device() ?: MTLCreateSystemDefaultDevice();
+    gDev = own_device();
+    // A comparison must fail visibly if its bundled driver could not be started.
+    if (!gDev && NSBundle.mainBundle.infoDictionary[@"GTSubmissionVariant"])
+        return NO;
+    if (!gDev)
+        gDev = MTLCreateSystemDefaultDevice();
     gQ = [gDev newCommandQueue];
     struct sigaction s = {.sa_sigaction = hit, .sa_flags = SA_SIGINFO};
     for (int i = 0; i < 5; i++)

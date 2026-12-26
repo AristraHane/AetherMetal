@@ -153,6 +153,35 @@ void whatAPassGathered() {
     expect("a pass whose accesses come at its end", tracker.take(), waiting(UnitAttachment, vertex | fragment));
 }
 
+// Transition from a few entries to a hash index while another table also caches places in the same memory.
+void growingTables() {
+    Memory memory[66];
+    Tracker first, second;
+    AccessTable<Memory> pass;
+    for (size_t n = 1; n <= 65; ++n) {
+        pass[&memory[n - 1]].writes |= attachment;
+        first.beginScope();
+        first.access(pass);
+        expect("a growing pass", first.take(), n == 1 ? Barrier{} : waiting(UnitAttachment, attachment));
+        if (first.accessed(&memory[n]) || pass.contains(&memory[n])) ++failures;
+        for (size_t i = 0; i < n; ++i) {
+            second.access(&memory[i], fragment, 0);
+            if (!first.accessed(&memory[i]) || !pass.contains(&memory[i]) || pass[&memory[i]].writes != attachment) ++failures;
+        }
+        if (pass.entries().size() != n) ++failures;
+    }
+    pass.clear();
+    if (pass.contains(&memory[0]) || !pass.entries().empty()) ++failures;
+    pass[&memory[64]].reads |= vertex;
+    if (pass[&memory[64]].writes || !pass.contains(&memory[64]) || pass.contains(&memory[0])) ++failures;
+    Tracker small;
+    step(small, memory[65], 0, transfer);
+    std::swap(first, small);
+    if (!first.accessed(&memory[65]) || first.accessed(&memory[0]) || small.accessed(&memory[65])) ++failures;
+    expect("a moved small table", step(first, memory[65], fragment, 0), waiting(UnitTransfer, fragment));
+    expect("a moved large table", step(small, memory[0], fragment, 0), waiting(UnitAttachment, fragment));
+}
+
 // Memory remembers its place in one table; no other may take that for its own.
 void tablesOfBothKinds() {
     Memory memory;
@@ -179,6 +208,7 @@ int main() {
     whatWasAccessed();
     manyResourcesAndTwoThreads();
     whatAPassGathered();
+    growingTables();
     tablesOfBothKinds();
     return failures != 0;
 }

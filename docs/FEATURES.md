@@ -136,7 +136,7 @@ These are refused or missing today:
 on their own. Nearly all of the others (over 13,000) are visible or extern functions, which are only compiled as part of a pipeline and
 cannot be judged that way; a few dozen use something the compiler does not know yet.
 
-## Measured
+## Earlier benchmark results
 
 Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, by `bench.*` of the test application. One run each, on a phone that was not cooled.
 
@@ -157,5 +157,7 @@ Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, by `bench.*` of the test applica
 The host timing in [`bench.passes`](../tests/app/bench.m) includes creating a command buffer, allocating and
 zeroing a shared buffer, encoding a 256-byte fill, submitting it and waiting for the completion handler.
 It estimates the mean by dividing 500 ms by the number of iterations completed in that interval.
+For the current queue, use the [submission latency tests](TESTING.md#submission-latency) to separate callback
+latency from an explicit wait and to check individual round trips at p50, p95 and p99.
 
 Upstream's numbers in [upstream's documents](upstream/METAL.en.md) come from another GPU and system. Do not compare the two.

@@ -29,8 +29,10 @@ public:
                 .queryType = VK_QUERY_TYPE_TIMESTAMP,
                 .queryCount = 2 * pairs,
             };
-            if (vkCreateQueryPool(gpu->handle, &info, nullptr, &_pool) == VK_SUCCESS)
+            if (vkCreateQueryPool(gpu->handle, &info, nullptr, &_pool) == VK_SUCCESS) {
+                _free.reserve(pairs);
                 for (uint32_t i = 0; i < pairs; i++) _free.push_back(2 * i);
+            }
         }
         const uint32_t pair = _free.empty() ? none : _free.back();
         if (pair != none) _free.pop_back();
@@ -118,12 +120,18 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
         work.front().waits.insert(work.front().waits.begin(), waits.begin(), waits.end());
         _segments.pop_back();
     }
-    std::ranges::move(work, std::back_inserter(_segments));
-    work.clear();
+    if (_segments.empty()) _segments.swap(work);
+    else {
+        std::ranges::move(work, std::back_inserter(_segments));
+        work.clear();
+    }
     _upkeep.absorb(std::move(recorded->_upkeep));
     std::swap(_hazards, recorded->_hazards);
-    std::ranges::move(recorded->_residencySets, std::back_inserter(_residencySets));
-    recorded->_residencySets.clear();
+    if (_residencySets.empty()) _residencySets.swap(recorded->_residencySets);
+    else {
+        std::ranges::move(recorded->_residencySets, std::back_inserter(_residencySets));
+        recorded->_residencySets.clear();
+    }
     recorded->_updatedFences.clear();
     std::swap(_meshMemory, recorded->_meshMemory);
     std::swap(_times, recorded->_times);
@@ -146,9 +154,11 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
         if (vkEndCommandBuffer(segment.commands) != VK_SUCCESS) [self failWithoutMemoryFor:@"commands"];
     }
     if (_upkeep.lacksMemory()) [self failWithoutMemoryFor:@"arguments"];
-    _hazards.forEach([&](AdrenoMemory *memory, bool) { if (memory->_givenUp) [self failWithoutMemoryFor:@"a resource that was purgeable"]; });
     // From here until it is done, and no longer, or their owners would find no surface free for the next frame.
-    _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceIncrementUseCount(memory->_surface); });
+    _hazards.forEach([&](AdrenoMemory *memory, bool) {
+        if (memory->_givenUp) [self failWithoutMemoryFor:@"a resource that was purgeable"];
+        if (memory->_surface) IOSurfaceIncrementUseCount(memory->_surface);
+    });
 }
 
 // ---- handlers of the client's that run once it is scheduled
@@ -175,6 +185,9 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
                               VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         start = adreno::hostTime(_device->_gpu, ticks[0]);
         end = adreno::hostTime(_device->_gpu, ticks[1]);
+        // The client can retain completed buffers indefinitely. Their results are now local, so future
+        // submissions can reuse these two slots while the client still holds the buffer.
+        timestamps().give(std::exchange(_times, Timestamps::none));
     }
     // A client may keep the command buffer long after; what it used is free from here on.
     _hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });

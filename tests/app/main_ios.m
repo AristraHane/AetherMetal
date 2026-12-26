@@ -32,6 +32,7 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
     NSString *_lost;
     NSCondition *_awake;
     BOOL _away;
+    NSString *_variant;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -53,7 +54,10 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
     [c addObserver:self selector:@selector(back) name:UIApplicationWillEnterForegroundNotification object:nil];
     NSDictionary *s = [NSDictionary dictionaryWithContentsOfFile:doc(@"tests.state")];
     gt_copy = open(doc(@"tests.log").fileSystemRepresentation, O_CREAT | O_WRONLY | (s ? O_APPEND : O_TRUNC), 0644);
-    gTry = [NSBundle.mainBundle.bundleIdentifier hasSuffix:@"2"];
+    NSString *profile = NSBundle.mainBundle.infoDictionary[@"GTSubmissionVariant"];
+    if ([profile isEqual:@"base"] || [profile isEqual:@"trial"])
+        _variant = profile;
+    gTry = _variant || [profile isEqual:@"verify"] || [NSBundle.mainBundle.bundleIdentifier hasSuffix:@"2"];
     if (!gt_start([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"res"])) {
         gt_log("sum no Metal device");
         self.title = @"No Metal device";
@@ -61,6 +65,14 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
     }
     NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
     keep(nil);
+    if (_variant) {
+        // Each launch starts a fresh set after the opening animation. Never combine a previous partial run with this one.
+        self.navigationItem.leftBarButtonItem.title = @"Regression";
+        self.navigationItem.leftBarButtonItem.action = @selector(all);
+        self.navigationItem.rightBarButtonItem.action = @selector(submissions);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self submissions]; });
+        return;
+    }
     if (s && [s[@"version"] isEqual:v]) {
         NSArray *rest = s[@"rest"];
         _lost = rest.firstObject;
@@ -101,6 +113,9 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
 - (void)bench {
     [self run:[self named:@[ @"bench" ]]];
 }
+- (void)submissions {
+    [self run:[self named:@[ @"bench.submit." ]]];
+}
 - (void)away {
     [_awake lock];
     _away = YES;
@@ -133,6 +148,7 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
             }
     [self.tableView reloadData];
     NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    NSString *series = _variant && [names.firstObject hasPrefix:@"bench.submit."] ? _variant : nil;
     [NSThread detachNewThreadWithBlock:^{
       int k[3] = {0}, *c = k;
       NSMutableString *bad = [NSMutableString new];
@@ -141,6 +157,8 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
           [bad appendFormat:@" %@", self->_lost];
           self->_lost = nil;
       }
+      NSMutableArray<NSString *> *reports = series ? [NSMutableArray new] : nil;
+      const uint32_t run = series ? arc4random() : 0;
       for (NSUInteger i = 0; i < names.count; i++) {
           NSString *n = names[i];
           [self->_awake lock];
@@ -154,6 +172,8 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
             if (s == GT_FAIL)
                 [bad appendFormat:@" %@", m];
             gt_log("%s %s %s", m.UTF8String, gt_word(s), t.UTF8String);
+            if (series)
+                [reports addObject:F(@"submit %@ %08x %@ %s %@", series, run, m, gt_word(s), s == GT_PASS ? t : @"-")];
             dispatch_async(dispatch_get_main_queue(), ^{ [self put:m status:s text:t]; });
           });
       }
@@ -165,9 +185,12 @@ static void keep(NSDictionary *s) { // on the disk at once, or nothing when nil
         self.title = title;
       });
       for (int i = 0; i < 3; i++) {
+          // Repeat only the numeric benchmark records. The run number prevents double counting a delayed copy.
+          for (NSString *report in reports)
+              gt_log("%s", report.UTF8String);
           gt_log("sum PASS %d FAIL %d UNSUPPORTED %d;%s", c[0], c[1], c[2], bad.UTF8String);
           sleep(2);
-      } // (the console loses characters: three times)
+      }
     }];
 }
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {

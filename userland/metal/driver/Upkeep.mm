@@ -108,17 +108,28 @@ Slice Upkeep::copy(const void *bytes, size_t length) {
 bool Upkeep::lacksMemory() const { return !std::ranges::all_of(_blocks, &ArgumentBlock::isOfGpu); }
 
 void Upkeep::absorb(Upkeep &&other) {
-    std::ranges::move(other._objects, std::back_inserter(_objects));
+    // The destination of Metal 4 recording is normally empty. Transfer ownership of its backing stores
+    // without walking every retained object. Parallel render parts still append to work already recorded.
+    const auto append = [](auto &into, auto &from) {
+        if (into.empty()) into.swap(from);
+        else if (!from.empty()) {
+            into.insert(into.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
+            from.clear();
+        }
+    };
+    append(_objects, other._objects);
     // The last block stays the one in use.
-    _blocks.insert(_blocks.begin(), other._blocks.begin(), other._blocks.end());
-    if (_blocks.size() == other._blocks.size()) _used = other._used;
-    std::ranges::copy(other._commands, std::back_inserter(_commands));
-    std::ranges::copy(other._queries, std::back_inserter(_queries));
+    if (_blocks.empty()) {
+        _blocks.swap(other._blocks);
+        _used = other._used;
+    } else {
+        _blocks.insert(_blocks.begin(), other._blocks.begin(), other._blocks.end());
+        other._blocks.clear();
+    }
+    append(_commands, other._commands);
+    append(_queries, other._queries);
     other._heap = nullptr;
-    other._objects.clear();
-    other._blocks.clear();
-    other._commands.clear();
-    other._queries.clear();
+    other._used = 0;
 }
 
 void Upkeep::release() {
@@ -126,15 +137,18 @@ void Upkeep::release() {
     adreno::Device *gpu = _device->_gpu;
     for (VkCommandBuffer commands : _commands) adreno::recycle(gpu, commands);
     for (VkQueryPool queries : _queries) vkDestroyQueryPool(gpu->handle, queries, nullptr);
-    os_unfair_lock_lock(&poolLock);
-    std::erase_if(_blocks, [](const ArgumentBlock &block) {
-        if (block.borrowed) return true;
-        const bool keep = block.isOfGpu() && block.memory.bytes <= blockBytes && pool().size() < blocksKept;
-        if (keep) pool().push_back(block);
-        return keep;
-    });
-    os_unfair_lock_unlock(&poolLock);
-    for (const ArgumentBlock &block : _blocks) freeBlock(gpu, block);
+    // Empty, moved and Metal 4 allocator-owned lists do not return anything to the shared pool.
+    if (!std::ranges::all_of(_blocks, &ArgumentBlock::borrowed)) {
+        os_unfair_lock_lock(&poolLock);
+        std::erase_if(_blocks, [](const ArgumentBlock &block) {
+            if (block.borrowed) return true;
+            const bool keep = block.isOfGpu() && block.memory.bytes <= blockBytes && pool().size() < blocksKept;
+            if (keep) pool().push_back(block);
+            return keep;
+        });
+        os_unfair_lock_unlock(&poolLock);
+        for (const ArgumentBlock &block : _blocks) freeBlock(gpu, block);
+    }
     _heap = nullptr;
     _objects.clear();
     _blocks.clear();

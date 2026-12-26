@@ -16,6 +16,7 @@ public:
 
     // Work of value zero never reached the GPU: it is done as soon as what came before it.
     void push(std::vector<Work> submitted) {
+        if (submitted.empty()) return;
         {
             std::lock_guard lock(_lock);
             for (Work &work : submitted) {
@@ -30,7 +31,12 @@ public:
     // Returns once VALUE is done. Work up to it is finished then, or another thread is about to: one that finishes work now, or the
     // queue's. Waiting for that thread here could be waiting for a handler that waits for the caller.
     void wait(uint64_t value) {
-        while (!done(value)) _timeline.wait(value);
+        if (!done(value)) {
+            // An explicit waiter can find a short job done on the ring before the shared value has caught up.
+            // Poll only once, then use the usual interruptible wait for anything that is still running.
+            _timeline.poll(value);
+            while (!done(value)) _timeline.wait(value);
+        }
         {
             std::unique_lock lock(_lock);
             _changed.wait(lock, [&] { return _pushed >= value; });
@@ -43,24 +49,23 @@ public:
         finish(UINT64_MAX);
     }
 
-    // The queue's own thread, until stop.
+    // Sleep on the CPU while the queue is idle. Waiting on the GPU before anything has been submitted would spend the driver's
+    // short active wait too early, leaving even very short jobs to wait for a later interrupt or poll.
     void run() {
-        for (uint64_t next = 1;;) {
-            _timeline.wait(next);
-            uint64_t reached;                          // before looking for work: what comes after is for the next round
+        for (;;) {
+            uint64_t first;
             {
                 std::unique_lock lock(_lock);
-                _changed.wait(lock, [&] { return _stopping || _pushed >= next; });
-                if (_stopping) return;
-                reached = std::min(_timeline.completed(), _pushed);
+                _changed.wait(lock, [&] { return _stopping || !_work.empty(); });
+                if (_work.empty()) return;
+                first = _work.front().value;           // the first actual command buffer may span several jobs
             }
+            while (!done(first)) _timeline.wait(first);
             finishDone();
-            next = std::max(next, reached) + 1;
         }
     }
-    // The thread frees the timeline's queue as it leaves, so it may do so only after the last submission has returned.
+    // Called after the last submission returns. Drain any remaining work before the thread frees the queue.
     void stop() {
-        _timeline.submitNothing();                     // the next submission, which the thread waits for
         {
             std::lock_guard lock(_lock);
             _stopping = true;

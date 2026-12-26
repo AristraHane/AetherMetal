@@ -118,8 +118,10 @@ void startThread(const char *name, std::function<void()> run) {
     const bool recorded = vkEndCommandBuffer(commands) == VK_SUCCESS;
     const adreno::SurfaceUse surface = {memory->_allocation.memory, true};
     std::lock_guard lock(_queueLock);
-    const uint64_t value = recorded ? adreno::submit(_gpu, _queue, {&commands, 1}, {&surface, memory->_surface ? 1u : 0u}, {}, {}) : 0;
-    const bool done = value && adreno::wait(_gpu, _queue, value, UINT64_MAX) && adreno::newestFault(_queue) != value;
+    uint64_t through = 0;
+    const bool accepted = recorded && adreno::submit(_gpu, _queue, {&commands, 1}, {&surface, memory->_surface ? 1u : 0u}, {}, {}, through);
+    // Recycle only after any accepted prefix has finished, even on a refusal.
+    const bool done = through && adreno::wait(_gpu, _queue, through, UINT64_MAX) && accepted && adreno::newestFault(_queue) != through;
     adreno::recycle(_gpu, commands);
     return done;
 }

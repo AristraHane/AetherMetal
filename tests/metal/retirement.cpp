@@ -17,7 +17,11 @@ struct Gpu {
     std::condition_variable moved;
     uint64_t value = 0, submitted = 0;
     bool gone = false;
-    std::atomic<bool> submitting = false;
+    std::atomic<unsigned> waits = 0;
+    std::atomic<unsigned> polls = 0;
+    uint64_t hardware = 0;                             // reached by the GPU but not yet published
+    std::atomic<uint64_t> firstWait = 0;
+    std::atomic<bool> interrupted = false;
 
     void reach(uint64_t to) {
         { std::lock_guard held(lock); value = to; }
@@ -33,15 +37,22 @@ struct Timeline {
     Gpu *gpu;
     uint64_t completed() const { std::lock_guard held(gpu->lock); return gpu->value; }
     bool lost() const { std::lock_guard held(gpu->lock); return gpu->gone; }
+    void poll(uint64_t) const {
+        ++gpu->polls;
+        {
+            std::lock_guard held(gpu->lock);
+            if (gpu->hardware <= gpu->value) return;
+            gpu->value = gpu->hardware;
+        }
+        gpu->moved.notify_all();
+    }
     void wait(uint64_t value) const {
+        uint64_t none = 0;
+        gpu->firstWait.compare_exchange_strong(none, value);
+        gpu->waits++;
+        if (gpu->interrupted.exchange(false)) return;
         std::unique_lock held(gpu->lock);
         gpu->moved.wait(held, [&] { return gpu->value >= value || gpu->gone; });
-    }
-    void submitNothing() const {
-        gpu->submitting = true;
-        gpu->reach(++gpu->submitted);
-        usleep(1000);                                  // done before the call returns, as on a real GPU
-        gpu->submitting = false;
     }
 };
 
@@ -64,22 +75,15 @@ struct Queue {
     Retirement<Timeline, Work> retirement{Timeline{&gpu}};
     std::vector<int> finished;
     std::thread own;
-    bool leftDuringASubmission = false;
 
     void submit(int name, std::function<void()> handler = [] {}) {
         retirement.push({{++gpu.submitted, [this, name, handler] { finished.push_back(name); handler(); }}});
     }
     void refuse(int name) { retirement.push({{0, [this, name] { finished.push_back(name); }}}); }
-    void start() {
-        own = std::thread([this] {
-            retirement.run();
-            leftDuringASubmission = gpu.submitting;    // it would free the queue now
-        });
-    }
+    void start() { own = std::thread([this] { retirement.run(); }); }
     void stop() {
         retirement.stop();
         own.join();
-        expect("the thread leaves after the last submission", !leftDuringASubmission);
     }
 };
 
@@ -135,6 +139,76 @@ void workTheGpuNeverSaw() {
     queue.gpu.reach(1);
     queue.retirement.wait(1);
     expect("which comes with the work before it", queue.finished == std::vector{1, 2});
+}
+
+void refusedAndAlreadyCompletedWork() {
+    Queue queue;
+    std::atomic<int> done = 0;
+    queue.start();
+    queue.retirement.push({});
+    queue.retirement.push({{0, [&] { done++; }}});
+    while (done < 1) std::this_thread::yield();
+    queue.gpu.reach(1);
+    queue.submit(1, [&] { done++; });
+    while (done < 2) std::this_thread::yield();
+    queue.retirement.push({{0, [&] { done++; }}});
+    while (done < 3) std::this_thread::yield();
+    queue.stop();
+    expect("a refusal needs no later submission", done == 3);
+    expect("no wait for future work", !queue.gpu.waits);
+    expect("closing the queue needs no GPU submission", queue.gpu.submitted == 1);
+}
+
+void splitSubmissionAndStop() {
+    Queue queue;
+    queue.gpu.submitted = 2;                          // two jobs but no complete command buffer yet
+    queue.gpu.interrupted = true;
+    queue.submit(1);
+    queue.submit(2);
+    queue.start();
+    while (queue.gpu.waits < 2) std::this_thread::yield();
+    expect("wait for the first command buffer's last job", queue.gpu.firstWait == 3);
+    queue.retirement.stop();
+    queue.gpu.reach(4);
+    queue.own.join();
+    expect("drain all work before leaving", queue.finished == std::vector{1, 2});
+    expect("the completion thread uses the original wait", !queue.gpu.polls);
+}
+
+void anExplicitWaitPublishesDoneWork() {
+    Queue queue;
+    queue.submit(1);
+    queue.submit(2);
+    queue.gpu.hardware = 2;
+    queue.retirement.wait(1);
+    expect("polling a newer value respects the waiter's limit", queue.finished == std::vector{1});
+    queue.retirement.wait(2);
+    expect("do not poll again after publication", queue.gpu.polls == 1 && !queue.gpu.waits);
+    expect("both command buffers completed", queue.finished == std::vector{1, 2});
+}
+
+void aPendingWaitPollsOnlyOnce() {
+    Queue queue;
+    queue.gpu.interrupted = true;
+    queue.submit(1);
+    std::thread client([&] { queue.retirement.wait(1); });
+    while (queue.gpu.waits < 2) std::this_thread::yield();
+    queue.gpu.reach(1);
+    client.join();
+    expect("no loop of polls on a pending or interrupted wait", queue.gpu.polls == 1 && queue.gpu.waits == 2);
+    expect("pending work completed", queue.finished == std::vector{1});
+}
+
+void anExplicitWaitSharesTheCompletion() {
+    Queue queue;
+    queue.submit(1);
+    queue.gpu.hardware = 1;
+    queue.start();
+    while (!queue.gpu.waits) std::this_thread::yield();
+    queue.retirement.wait(1);
+    queue.stop();
+    expect("the two waiters finish once", queue.finished == std::vector{1});
+    expect("no duplicate poll by the worker", queue.gpu.polls == 1 && queue.gpu.waits == 1);
 }
 
 void nobodyWaits() {
@@ -201,6 +275,11 @@ int main() {
     aHandlerWaitsForLaterWork();
     aWaiterIsNotHeldUpByALaterHandler();
     workTheGpuNeverSaw();
+    refusedAndAlreadyCompletedWork();
+    splitSubmissionAndStop();
+    anExplicitWaitPublishesDoneWork();
+    aPendingWaitPollsOnlyOnce();
+    anExplicitWaitSharesTheCompletion();
     nobodyWaits();
     theGpuIsLost();
     whatUsesSomething();

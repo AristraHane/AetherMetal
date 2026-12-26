@@ -16,8 +16,9 @@ struct QueueTimeline {
     adreno::Queue *queue;
     uint64_t completed() const { return adreno::completed(queue); }
     bool lost() const { return adreno::lost(gpu); }
+    // The expired deadline skips the userspace spin. GpuDevice::sleep checks the ring once before returning.
+    void poll(uint64_t value) const { (void)adreno::wait(gpu, queue, value, mach_absolute_time()); }
     void wait(uint64_t value) const { adreno::wait(gpu, queue, value, UINT64_MAX); }
-    void submitNothing() const { adreno::submit(gpu, queue, {}, {}, {}, {}); }
 };
 
 struct Submitted {
@@ -169,9 +170,10 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
     const uint64_t start = mach_absolute_time();
     const auto submit = [&] {
         const uint64_t first = _submitted + 1;
-        const uint64_t value = adreno::submit(_device->_gpu, _queue, batch.commands, batch.surfaces, batch.waits, batch.signals);
+        uint64_t through = _submitted;
+        const bool accepted = adreno::submit(_device->_gpu, _queue, batch.commands, batch.surfaces, batch.waits, batch.signals, through);
         NSError *refusal = nil;
-        if (!value) {
+        if (!accepted) {
             const bool lost = adreno::lost(_device->_gpu);
             refusal = lost ? gpuIsGone() : commandBufferError(MTLCommandBufferErrorNotPermitted, @"The GPU did not take the work");
             logRefusal(refusal.localizedDescription);
@@ -179,15 +181,16 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
         }
         for (Submitted &one : batch.finished) {
             if (!one.first) one.first = first;
-            one.value = one.commandBuffer->_value = value;
+            // A split buffer can have earlier jobs in flight even if this batch was refused.
+            one.value = through;
+            // A rejected buffer has no new timeline value of its own. Its client still waits for the error callback.
+            one.commandBuffer->_value = accepted ? through : 0;
             one.refusal = refusal;
         }
         for (const Submitted &one : batch.finished) [self tellScheduled:one.commandBuffer since:start error:refusal];
         _retirement->push(std::move(batch.finished));
-        if (!value)                                    // which no completed value will tell anyone of
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = _retirement] { retirement->finishDone(); });
         batch = {};
-        if (value) _submitted = value;
+        _submitted = through;
         return refusal;
     };
     for (NSUInteger i = 0; i < count; i++) {

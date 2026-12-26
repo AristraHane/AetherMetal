@@ -50,6 +50,7 @@ Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on 
 - The driver does not yet support hardware performance sampling or conditional tile dispatch in [**Metal 4**](docs/FEATURES.md#metal-4). ML tests cover three small networks with fixed shapes.
 - **Apple7 is the highest Apple family reported.** Lossy texture compression is unavailable. [8× MSAA](docs/FEATURES.md#8-msaa-on-adreno-840) works on tested formats up to 64 bits per pixel. A [sample shader](tests/app/shaders/split8.metal) splits RGBA32Float or RGBA32Uint across two RG32 attachments. Applications must opt into that layout. A single 128-bit attachment at 8× is unsupported.
 - **One device, one system version.** Nothing here has been tried on another phone, and the Adreno 830 that upstream supports has not been tested with these changes.
+- On Adreno 840, [Metal 4 submission with feedback](docs/TESTING.md#submission-latency) took **33.91 µs** per round trip, down from 66.67 µs in the same warm test. This includes encoding and observing completion.
 - The [256-byte buffer benchmark](docs/FEATURES.md#measured) took 0.19–0.25 ms per iteration, including allocation, encoding, submission and the completion callback.
 - We have no comparison with an iPhone; the numbers above say what the driver reaches, not how it ranks.
 
