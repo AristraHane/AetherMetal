@@ -38,7 +38,7 @@ Upstream at v0.15.0 (commit `99d7077`), and this repository:
 
 Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on a self-built XNU kernel:
 
-- **134 of 134 graphics tests passed** with the driver bundled in [`tests/app`](tests/app). No test failed or was skipped.
+- **135 of 135 graphics tests passed** with the driver bundled in [`tests/app`](tests/app). No test failed or was skipped.
 - All 26 [Metal 4 tests](docs/TESTING.md#metal-4) passed, including allocator reuse, specialised and stitched function archives, ray tracing after relocation, multisampled tile shading, inline tensors and three ML networks.
 - The [interface inventory](docs/TESTING.md#metal-4-interface-inventory) found 239 implementations and 39 inherited methods across 15 classes. It includes private selectors and does not measure full conformance.
 - **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)
@@ -48,7 +48,7 @@ Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on 
 What it is **not**:
 
 - **Metal 4 coverage is partial.** [Current limits](docs/FEATURES.md#metal-4) include hardware performance sampling and conditional tile dispatch. ML tests cover three small networks with fixed shapes.
-- **Apple7 is the highest Apple family reported.** Lossy texture compression is unavailable. [8× MSAA](docs/FEATURES.md#8-msaa-on-adreno-840) works on tested formats up to 64 bits per pixel. RGBA32Float and RGBA32Uint are excluded.
+- **Apple7 is the highest Apple family reported.** Lossy texture compression is unavailable. [8× MSAA](docs/FEATURES.md#8-msaa-on-adreno-840) works on tested formats up to 64 bits per pixel. A [sample shader](tests/app/shaders/split8.metal) splits RGBA32Float or RGBA32Uint across two RG32 attachments. Applications must opt into that layout. A single 128-bit attachment at 8× is unsupported.
 - **One device, one system version.** Nothing here has been tried on another phone, and the Adreno 830 that upstream supports has not been tested with these changes.
 - Submitting a job and waiting for it takes 0.19 to 0.25 ms, more than it should.
 - We have no comparison with an iPhone; the numbers above say what the driver reaches, not how it ranks.

@@ -4,7 +4,7 @@
 
 ## The test application
 
-`tests/app` contains 134 graphics tests for iOS, plus benchmarks. The tests check results such as buffer contents, pixels, timestamps
+`tests/app` contains 135 graphics tests for iOS, plus benchmarks. The tests check results such as buffer contents, pixels, timestamps
 and callbacks. Most can also run on a Mac with Apple's driver.
 
 **On a Mac**, build the command line tool and give it the names of tests or groups to run.
@@ -29,7 +29,7 @@ The application runs all tests except benchmarks by default. Pass `metal4.` as a
 
 | Run | Passed | Failed | Unsupported |
 | --- | ---: | ---: | --- |
-| Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 134 | 0 | 0 |
+| Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 135 | 0 | 0 |
 | Metal 4 only, included in the iOS row above | 26 | 0 | 0 |
 | Metal 4 only, Mac with Apple's driver and `MTL_DEBUG_LAYER=1` | 23 | 0 | 0 |
 
@@ -82,6 +82,13 @@ float and integer targets including colour slot 7, memoryless resolve, three lay
 With the bundled driver, `metal4.counters` also tries to resolve three timestamps into space for one. It checks for an error
 in the commit feedback and verifies that the buffer is unchanged. The Mac skips this invalid input because API validation can
 abort the process.
+
+### 8× MSAA with two physical targets
+
+Run `msaa.split128` for the [two-attachment experiment](FEATURES.md#explicit-two-attachment-experiment).
+For each of RG32Float and RG32Uint, a 37×23 image has 6,808 sample positions. The test checks each of the four
+channels at every position and every pixel of the merged RGBA32 output. The fragment shader writes mask `0xa5`
+and depth values on opposite sides of the depth test on alternating columns. Neither path enables blending.
 
 ## Tests without a GPU
 

@@ -527,6 +527,93 @@ T(msaa8) {
     return GT_PASS;
 }
 
+// A shader-controlled MRT experiment. The driver still rejects a single 128-bit
+// multisample attachment at 8x, so the two physical attachments are explicit.
+T(msaa_split) {
+    if (![gDev supportsTextureSampleCount:8])
+        gt_skip(@"requires 8x MSAA");
+    enum { W = 37, H = 23 };
+    for (int integer = 0; integer < 2; ++integer)
+        @autoreleasepool {
+            MTLPixelFormat fmt = integer ? MTLPixelFormatRG32Uint : MTLPixelFormatRG32Float;
+            MTLRenderPipelineDescriptor *d = gt_rpd(@"split8", @"split_vs", integer ? @"split_uint" : @"split_float", fmt);
+            d.colorAttachments[1].pixelFormat = fmt;
+            d.rasterSampleCount = 8;
+            d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            id<MTLRenderPipelineState> pso = gt_rps(d);
+            MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+            dd.depthCompareFunction = MTLCompareFunctionLess;
+            dd.depthWriteEnabled = YES;
+            id<MTLDepthStencilState> ds = [gDev newDepthStencilStateWithDescriptor:dd];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+            NSMutableArray *args = [NSMutableArray array];
+            for (int a = 0; a < 2; ++a) {
+                MTLRenderPassColorAttachmentDescriptor *color = pass.colorAttachments[a];
+                color.texture = gt_target(fmt, W, H, 8, MTLStorageModePrivate);
+                color.loadAction = MTLLoadActionClear;
+                color.clearColor = MTLClearColorMake(0, 0, 0, 0);
+                color.storeAction = integer ? MTLStoreActionStore : MTLStoreActionStoreAndMultisampleResolve;
+                if (!integer)
+                    color.resolveTexture = gt_target(fmt, W, H, 1, MTLStorageModePrivate);
+                [args addObject:color.texture];
+            }
+            if (!integer)
+                for (int a = 0; a < 2; ++a)
+                    [args addObject:pass.colorAttachments[a].resolveTexture];
+            pass.depthAttachment.texture = gt_target(MTLPixelFormatDepth32Float, W, H, 8, MTLStorageModeMemoryless);
+            pass.depthAttachment.loadAction = MTLLoadActionClear;
+            pass.depthAttachment.clearDepth = .5;
+            pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+            id<MTLCommandBuffer> cb = [gQ commandBuffer];
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+            [enc setDepthStencilState:ds];
+            [enc setRenderPipelineState:pso];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            gt_run(cb);
+
+            MTLPixelFormat output = integer ? MTLPixelFormatRGBA32Uint : MTLPixelFormatRGBA32Float;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:output width:W height:H mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            id<MTLTexture> merged = [gDev newTextureWithDescriptor:td];
+            id<MTLBuffer> raw = gt_buf(NULL, W * H * 8 * 16);
+            NEED(ds && merged && raw, @"split resources");
+            [args addObjectsFromArray:@[ merged, raw ]];
+            gt_kernel(gt_cps(@"split8", integer ? @"join_uint" : @"join_float"), args, MTLSizeMake(W, H, 1), MTLSizeMake(8, 8, 1));
+            NSData *done = gt_read(merged, 16);
+            for (unsigned y = 0; y < H; ++y)
+                for (unsigned x = 0; x < W; ++x) {
+                    unsigned pixel = W * y + x;
+                    float average[4] = {};
+                    for (unsigned i = 0; i < 8; ++i) {
+                        unsigned q = x + 64 * y + 4096 * i;
+                        BOOL hit = !(x & 1) && ((0xa5u >> i) & 1);
+                        uint32_t u[] = {0x81230000u + q, 0xffff0000u + q, q * 127 + 1, 0xa5000021u ^ q};
+                        float f[] = {65536.f + q, -131072.f + 2.f * q, (q + 1) / 64.f, .5f + q / 65536.f};
+                        for (unsigned lane = 0; lane < 4; ++lane) {
+                            unsigned index = 4 * (8 * pixel + i) + lane;
+                            if (integer) {
+                                uint32_t want = hit ? u[lane] : 0;
+                                NEED(((const uint32_t *)raw.contents)[index] == want, @"split uint pixel %u sample %u lane %u", pixel, i, lane);
+                                if (!i)
+                                    NEED(((const uint32_t *)done.bytes)[4 * pixel + lane] == want, @"split uint resolve %u lane %u", pixel, lane);
+                            } else {
+                                float want = hit ? f[lane] : 0.f;
+                                NEED(((const float *)raw.contents)[index] == want, @"split float pixel %u sample %u lane %u", pixel, i, lane);
+                                average[lane] += want / 8.f;
+                            }
+                        }
+                    }
+                    if (!integer)
+                        for (unsigned lane = 0; lane < 4; ++lane)
+                            NEED(((const float *)done.bytes)[4 * pixel + lane] == average[lane], @"split float resolve %u lane %u", pixel, lane);
+                }
+        }
+    SAY(@"two RG32 targets, 8x, depth and mask, exact Float32 and UInt32 results");
+    return GT_PASS;
+}
+
 T(msaa_memoryless) { // samples that never reach memory, with depth
     GRect r[2] = {box(-1, 1, 1, -1, 0, 1, 0, 1, .3f), box(-1, 1, 1, -1, 1, 0, 0, 1, .6f)};
     id<MTLTexture> ms = gt_target(RGBA8, 64, 64, 4, MTLStorageModeMemoryless),
@@ -1794,6 +1881,7 @@ const GTest gt_render[] = {{"apple7.interpolant", pull},
                            {"msaa.2x", msaa2},
                            {"msaa.4x", msaa4},
                            {"msaa.8x", msaa8},
+                           {"msaa.split128", msaa_split},
                            {"msaa.memoryless_depth", msaa_memoryless},
                            {"depth.compare", depth},
                            {"stencil.ops", stencil},

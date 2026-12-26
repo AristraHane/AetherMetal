@@ -50,8 +50,19 @@ individual sample values written through a `0xa5` sample mask. Two additional pa
 | Depth, sample zero, minimum and maximum | Depth16Unorm, Depth32Float, Depth32Float_Stencil8 |
 
 Use an optimal 2D render attachment with at most 64 bits per texel. Storage images and 128-bit formats such as RGBA32Float
-and RGBA32Uint are excluded. The pipeline and image checks reject wider formats. There is no split-attachment fallback.
-This feature is available independently of the [Apple GPU family](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
+and RGBA32Uint are excluded. The pipeline and image checks reject wider formats. This feature is available
+independently of the [Apple GPU family](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
+
+### Explicit two-attachment experiment
+
+When the application controls the shaders, [`split8.metal`](../tests/app/shaders/split8.metal) writes RG and BA
+to two RG32 attachments in one draw. The Float32 path resolves both pairs in hardware and combines them in a
+compute pass. The UInt32 path selects sample zero in the compute pass. In both cases the test reads every sample
+and checks all four 32-bit channels, depth rejection and a sample mask.
+
+The application allocates two physical targets per logical colour. It also needs a single-sample output for the
+merge. The driver does not automatically split a texture. This experiment leaves blending disabled and does
+not cover cross-attachment alpha blending, framebuffer fetch, resource aliases or texture views.
 
 ## Metal 4
 
