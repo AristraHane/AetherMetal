@@ -1,0 +1,91 @@
+<!-- Copyright (c) 2026 @hane.fly -->
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# AetherMetal
+
+**高通 Adreno GPU 在 iOS 上的原生 Metal 驱动，基于 Mesa Turnip。支持 Metal 3，GPU 家族到 Apple7，带光线追踪、网格着色器和 Tile 着色器。**
+
+[English](README.md) · [功能](docs/FEATURES.md) · [构建](docs/BUILDING.md) · [测试](docs/TESTING.md) · [移植](docs/PORTING.md) · [上游设计文档](docs/upstream/METAL.md)
+
+当 GPU 是 Adreno 而不是苹果自家 GPU 时，`Metal.framework` 加载的就是它。它用 Mesa 的 ir3 编译器把 Metal 的中间代码（AIR）直接编译成 Adreno 机器码，用静态链接进来的 Mesa Turnip（freedreno）录制命令，中间不经过 SPIR-V，也没有 Vulkan 转译层。在我们的手机上，整个 iOS 27 都由它绘制：桌面、Core Animation、Core Image、Metal Performance Shaders，以及 OpenGL ES 应用。
+
+本项目移植并扩展自 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的 **TurnipMetal**，它让 macOS 跑在了 Adreno 830 平板上。架构是上游的；这里把它搬到 iOS 和 Adreno 840，并补上了上游明确不支持的那部分 Metal。
+
+> [!IMPORTANT]
+> 它不是 App，也不能装到 iPhone 上。它是给运行在骁龙硬件上的 XNU 系统用的驱动，需要内核提供[移植文档](docs/PORTING.md)里描述的 GPU 接口。我们内核的板级部分（上电、固件、页表、命令环）不在本仓库里。
+
+## 相比上游多了什么
+
+上游 v0.15.0（提交 `99d7077`）与本仓库对比：
+
+| | 上游 TurnipMetal | AetherMetal |
+| --- | --- | --- |
+| 系统 | macOS 27 | iOS 27（arm64e） |
+| GPU | Adreno 830（骁龙 8 至尊版） | Adreno 840（第五代骁龙 8 至尊版，SM8850） |
+| GPU 家族 | Apple 1–3、Mac 1–2、Common 1–3 | **Apple 1–7、Mac 1–2、Common 1–3、Metal 3** |
+| 光线追踪 | 无 | 加速结构、相交函数、ray query、包围盒、更新、压缩 |
+| 网格着色器 | 无 | object 与 mesh 函数、间接绘制 |
+| Tile 着色器、imageblock、光栅顺序组 | 仅可编程混合 | 支持 |
+| 函数指针、动态库、二进制函数 | 无 | 支持 |
+| 间接命令缓冲 | 由 CPU 编码 | CPU 或 GPU 编码 |
+| 稀疏纹理、时间戳计数器、顶点放大、可编程采样位置 | 无 | 支持 |
+| SIMD 组矩阵、拉取式插值、重心坐标、64 位缓冲原子操作 | 无 | 支持 |
+| OpenGL ES | 无（macOS 上是 OpenGL） | OpenGL ES 1–3，走系统自带的渲染器 |
+
+细节和已知限制都写在[功能文档](docs/FEATURES.md)里。
+
+## 现状
+
+以下结果只来自一台设备：小米 17 Pro（SM8850，Adreno 840），iOS 27.2.1，自行编译的 XNU 内核。
+
+- **105 项图形测试通过 102 项，0 项失败**。另外 3 项不支持，并会如实报告：8× MSAA 和两项 Metal 4。测试程序在 [`tests/app`](tests/app)，同一套测试也能在苹果自己的驱动上跑，正确答案由此而来。
+- **OpenGL ES 测试 70 项全部通过**（那个测试程序还没有放进本仓库）。
+- 整个系统都跑在这个驱动上：桌面、控制中心、相机、照片、地图、Safari、视频。
+- 单精度 1,074 GFLOPS，半精度 3,513 GFLOPS；三角形 17.75 亿/秒；填充 429 亿像素/秒，开不开混合都一样。
+
+目前**做不到**的：
+
+- **还没有 Metal 4**，相关查询回答“否”，正在做。
+- **没有 Apple8 及以上**。这些家族要求有损纹理压缩，这颗 GPU 没有。
+- **只在一台设备、一个系统版本上验证过**。上游支持的 Adreno 830 没有用这些改动测试过。
+- 提交一个任务并等待完成要 0.19～0.25 毫秒，偏慢。
+- 没有和 iPhone 做过对比；上面的数字只说明驱动能跑到多少，不代表排名。
+
+## 工作原理
+
+结构图见[英文版](README.md#how-it-works)。应用进程里是驱动和作为库链接的 Turnip，系统的 Metal 编译服务里是编译插件，内核负责内存、时间线和调度。上游的原则照旧：每个事实只有一个主人；系统或 Mesa 已有的不重写；**做不到的就点名拒绝**，绝不悄悄忽略。
+
+| 目录 | 内容 |
+| --- | --- |
+| `userland/metal/driver` | Metal 的对象：资源、编码器、管线、冲突跟踪 |
+| `userland/metal/backend` | 用 Turnip 把要画的东西变成 Adreno 命令 |
+| `userland/metal/compiler` | 把 Metal 着色器编译成 Adreno 机器码 |
+| `userland/metal/mesa` | 对固定版本 Mesa 的补丁 |
+| `drivers/soc/gpu/Sm8750Gpu/core` | 内核一侧：内存、时间线、调度 |
+| `ports/xnu-sm8850` | 上述核心接到我们内核上的代码，可作移植参考 |
+| `tests` | 测试程序、上游的一致性用例、主机测试 |
+
+想看这里改了什么，把上游的 `99d7077` 检出到本仓库旁边，运行 `git diff --no-index ../onepluspad-2pro-macos/userland/metal userland/metal`（`drivers/soc/gpu/Sm8750Gpu/core` 同理）。
+
+驱动包、其中的类和内核公布的名字沿用上游的 `TurnipMetal`：它们是驱动、系统和内核之间的接口。
+
+## 构建
+
+需要 Apple 芯片的 Mac 和 Xcode：
+
+```bash
+xcode-select -p && brew install llvm cmake bison glslang
+./build.py setup        # 下载固定版本的 Mesa 和 LLVM 到 .cache
+./build.py all          # 生成 build/TurnipMetal.bundle
+```
+
+各步骤的说明见[构建文档](docs/BUILDING.md)。
+
+## 致谢
+
+感谢设计并写出 TurnipMetal 的 [yzddmr6](https://github.com/yzddmr6/onepluspad-2pro-macos) 与贡献者；感谢 [Mesa](https://mesa3d.org/) 与 freedreno 开发者，最难的部分由 Turnip 和 ir3 完成；感谢 [LLVM](https://llvm.org/)；也感谢 [NOTICE](NOTICE) 中列出的内核部分与补丁的作者：Shad0w23333、UniXNU、Leo Zhang、HuJK、Thxsry 等。
+
+## 许可证
+
+[BSD-2-Clause-Patent](LICENSE)；内核部分和 Mesa 补丁为 MIT，以每个文件的 SPDX 行为准。本仓库不含苹果或高通的文件。
+
+本项目与苹果、高通、小米、Mesa 项目及上游 TurnipMetal 均无隶属关系。

@@ -1,0 +1,111 @@
+<!-- Copyright (c) 2026 @hane.fly -->
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# AetherMetal
+
+**A native Metal driver for Qualcomm Adreno GPUs on iOS, built on Mesa's Turnip — Metal 3, GPU families up to Apple7, with ray tracing, mesh shaders and tile shaders.**
+
+[中文](README.zh-CN.md) · [Features](docs/FEATURES.md) · [Building](docs/BUILDING.md) · [Testing](docs/TESTING.md) · [Porting](docs/PORTING.md) · [Upstream's design document](docs/upstream/METAL.en.md)
+
+AetherMetal is what `Metal.framework` loads when the GPU is an Adreno instead of an Apple GPU. It compiles Metal's intermediate code (AIR) straight to Adreno machine code with Mesa's ir3 compiler, records command streams with Mesa's Turnip (freedreno) linked in as a library, and goes through neither a Metal-to-Vulkan translation layer nor SPIR-V. On our phone it draws the whole iOS 27 system: SpringBoard, Core Animation, Core Image, Metal Performance Shaders and OpenGL ES applications.
+
+It is a port and extension of **TurnipMetal** from [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos), which brought macOS to an Adreno 830 tablet. The architecture is theirs; this repository moves it to iOS and to the Adreno 840, and adds the part of Metal that upstream refuses.
+
+> [!IMPORTANT]
+> This is not something to install on an iPhone, and it is not an application. It is a driver for XNU-based systems running on Snapdragon hardware, and it needs a kernel that offers the GPU interface described in [Porting](docs/PORTING.md). The board layer of our kernel (power-up, firmware, page tables, command ring) is not in this repository.
+
+## What it adds to upstream
+
+Upstream at v0.15.0 (commit `99d7077`), and this repository:
+
+| | Upstream TurnipMetal | AetherMetal |
+| --- | --- | --- |
+| System | macOS 27 | iOS 27 (arm64e) |
+| GPU | Adreno 830 (Snapdragon 8 Elite) | Adreno 840 (Snapdragon 8 Elite Gen 5, SM8850) |
+| GPU families | Apple 1–3, Mac 1–2, Common 1–3 | **Apple 1–7, Mac 1–2, Common 1–3, Metal 3** |
+| Ray tracing | – | acceleration structures, intersection functions, ray queries, bounding boxes, refit, compaction |
+| Mesh shaders | – | object and mesh functions, indirect draws |
+| Tile shaders, imageblocks, raster order groups | programmable blending only | yes |
+| Function pointers, dynamic libraries, binary functions | – | yes |
+| Indirect command buffers | encoded by the CPU | encoded by the CPU or the GPU |
+| Sparse textures, timestamp counters, vertex amplification, programmable sample positions | – | yes |
+| SIMD-group matrices, pull-model interpolation, barycentric coordinates, 64-bit buffer atomics | – | yes |
+| OpenGL ES | – (macOS OpenGL) | OpenGL ES 1–3 through the system's own renderer |
+
+[Features](docs/FEATURES.md) has the details, with every limit we know of.
+
+## Status
+
+Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on a self-built XNU kernel:
+
+- **102 of 105 graphics tests pass** and none fails; three are unsupported and say so (8× MSAA, two Metal 4 tests). The tests are in [`tests/app`](tests/app) and run on Apple's own driver as well, which is how we know what the right answer is.
+- **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)
+- The whole system runs on the driver: home screen, Control Center, Camera, Photos, Maps, Safari, video.
+- Single precision reaches 1,074 GFLOPS, half precision 3,513; 1,775 M triangles/s; 42.9 Gpixel/s of fill, blended or not.
+
+What it is **not**:
+
+- **No Metal 4 yet.** The queries answer no. It is being worked on.
+- **No Apple8 or later.** Those families include lossy texture compression, which this GPU does not have.
+- **One device, one system version.** Nothing here has been tried on another phone, and the Adreno 830 that upstream supports has not been tested with these changes.
+- Submitting a job and waiting for it takes 0.19 to 0.25 ms, more than it should.
+- We have no comparison with an iPhone; the numbers above say what the driver reaches, not how it ranks.
+
+## How it works
+
+```mermaid
+flowchart TB
+    subgraph app["Application, or the window server"]
+        framework["Metal.framework (system)"] --> driver["Driver<br/>userland/metal/driver"]
+        driver -- "adreno.h" --> backend["Back end: Mesa's Turnip as a library<br/>userland/metal/backend"]
+    end
+    subgraph service["The system's Metal compiler service"]
+        compiler["Compiler plug-in: AIR → NIR → ir3 machine code<br/>userland/metal/compiler"]
+    end
+    subgraph kernel["XNU"]
+        gpu["GPU core: memory, timelines, queues<br/>drivers/soc/gpu/Sm8750Gpu/core"]
+        port["Port to one kernel<br/>ports/xnu-sm8850"]
+        gpu --- port
+    end
+    framework -- "shaders not in the cache" --> compiler
+    compiler -- "machine code, shader_abi.h" --> driver
+    backend -- "gpu_abi.h" --> gpu
+    port --> hw["Adreno 840"]
+```
+
+Upstream's rules still hold: one owner for each fact, nothing written twice that the system or Mesa already has, and **what cannot be done is refused by name**, never silently ignored. Their [design document](docs/upstream/METAL.en.md) explains why, and is worth reading first.
+
+| Directory | What it is |
+| --- | --- |
+| `userland/metal/driver` | Metal's objects: resources, encoders, pipelines, hazards |
+| `userland/metal/backend` | what is to be drawn, turned into Adreno commands with Turnip |
+| `userland/metal/compiler` | Metal's shaders to Adreno machine code |
+| `userland/metal/mesa` | patches to the pinned Mesa |
+| `drivers/soc/gpu/Sm8750Gpu/core` | the kernel's side: memory, timelines, scheduling |
+| `ports/xnu-sm8850` | that core on our kernel, as an example of a port |
+| `tests` | the test application, upstream's conformance cases, host tests |
+
+To see what was changed here, check upstream out at `99d7077` beside this repository and run `git diff --no-index ../onepluspad-2pro-macos/userland/metal userland/metal` (and the same for `drivers/soc/gpu/Sm8750Gpu/core`).
+
+The bundle, its classes and the name the kernel publishes keep upstream's name, `TurnipMetal`: they are the interface between the driver, the system and the kernel.
+
+## Building
+
+On an Apple silicon Mac with Xcode:
+
+```bash
+xcode-select -p && brew install llvm cmake bison glslang
+./build.py setup        # fetches the pinned Mesa and LLVM into .cache
+./build.py all          # build/TurnipMetal.bundle
+```
+
+[Building](docs/BUILDING.md) says what each step makes. Build outputs are unsigned but for an ad hoc signature.
+
+## Thanks
+
+This would not exist without [yzddmr6](https://github.com/yzddmr6/onepluspad-2pro-macos) and contributors, who designed and wrote TurnipMetal; the [Mesa](https://mesa3d.org/) and freedreno developers, whose Turnip and ir3 do the hardest part; [LLVM](https://llvm.org/); and the authors of the kernel parts and patches listed in [NOTICE](NOTICE): Shad0w23333, UniXNU, Leo Zhang, HuJK, Thxsry and others.
+
+## Licence
+
+[BSD-2-Clause-Patent](LICENSE); the kernel parts and the patches to Mesa are MIT. The SPDX line of each file decides. This repository contains no Apple and no Qualcomm files.
+
+Not affiliated with Apple, Qualcomm, Xiaomi, the Mesa project or upstream TurnipMetal. Metal, iOS and iPhone are trademarks of Apple Inc.; Adreno and Snapdragon are trademarks of Qualcomm.

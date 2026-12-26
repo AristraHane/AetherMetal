@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Sat, 26 Dec 2026 01:00:00 -0500
+Subject: [PATCH] tu: Let the GPU write the packets of a dispatch
+
+Metal's indirect command buffers hold dispatches whose grid and threadgroup
+size a shader decides. Let the caller of tu_dispatch provide the packets
+that depend on them, and the driver params, in memory the GPU has written.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -925,6 +925,15 @@
+     */
+    uint16_t local_size[3];
+    uint32_t shared_size;
++
++   /**
++    * Packets that set the grid, the workgroup's size and the shared memory
++    * and start the dispatch, or do nothing. The GPU writes them and, where
++    * the shader reads any, its driver params. Nothing else above is used.
++    */
++   VkDeviceAddress commands;
++   uint32_t command_dwords;
++   VkDeviceAddress driver_params;
+ };
+ 
+ template <chip CHIP>
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10280,7 +10280,10 @@
+ 
+       uint64_t iova = 0;
+ 
+-      if (!info->indirect) {
++      if (info->commands) {
++         assert(info->driver_params && !(info->driver_params & 0xf));
++         iova = info->driver_params;
++      } else if (!info->indirect) {
+          struct ir3_driver_params_cs driver_params =
+             build_driver_params_cs(variant, info, local_size);
+ 
+@@ -10459,13 +10462,13 @@
+ tu_dispatch(struct tu_cmd_buffer *cmd,
+             const struct tu_dispatch_info *info)
+ {
+-   if (!info->indirect &&
++   if (!info->indirect && !info->commands &&
+        (info->blocks[0] == 0 || info->blocks[1] == 0 || info->blocks[2] == 0))
+       return;
+ 
+    struct tu_cs *cs = &cmd->cs;
+    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+-   const bool variable_size = info->local_size[0] != 0;
++   const bool variable_size = !info->commands && info->local_size[0] != 0;
+    const uint16_t *local_size =
+       variable_size ? info->local_size : shader->variant->local_size;
+ 
+@@ -10530,11 +10533,13 @@
+    }
+ 
+    if (CHIP >= A7XX) {
+-      bool num_groups_known = !info->indirect && !info->unaligned;
++      bool num_groups_known = !info->indirect && !info->unaligned && !info->commands;
+       tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, shader->variant, local_size, num_groups_known ? num_groups : NULL));
+    }
+ 
+-   if (info->unaligned) {
++   if (info->commands) {
++      /* The packets have it. */
++   } else if (info->unaligned) {
+       assert(CHIP >= A7XX);
+ 
+       if (info->indirect) {
+@@ -10676,7 +10681,11 @@
+       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
+    }
+ 
+-   if (info->indirect) {
++   if (info->commands) {
++      tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
++      tu_cs_emit_qw(cs, info->commands);
++      tu_cs_emit(cs, info->command_dwords);
++   } else if (info->indirect) {
+       trace_start_compute_indirect(&cmd->trace, cs, cmd, info->unaligned,
+                                    const_cast<char *>(shader->variant->blake3_str));
+ 
+-- 
+2.50.1
+

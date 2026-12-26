@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Fri, 25 Dec 2026 22:00:00 -0500
+Subject: [PATCH] tu: Order fragments of passes without attachments
+
+The flag that asks for rasterization order was only read when the pass has
+color attachments. Metal's raster order groups also cover textures and
+buffers, which a pass may write without having an attachment.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/tu_pipeline.cc |   12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -4594,6 +4594,17 @@
+    if (fs && fs->fs.dynamic_input_attachments_used)
+       pipeline->output.raster_order_attachment_access = true;
+ 
++   /* A pass without color attachments ignores its blend state, but Metal's
++    * raster order groups order what fragments do to other memory.
++    */
++   const VkPipelineColorBlendStateCreateInfo *blend_info =
++      builder->create_info->pColorBlendState;
++   if ((builder->state &
++        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) &&
++       blend_info && (blend_info->flags &
++          VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT))
++      pipeline->output.raster_order_attachment_access = true;
++
+    bool raster_order_attachment_access =
+       pipeline->output.raster_order_attachment_access ||
+       pipeline->ds.raster_order_attachment_access ||

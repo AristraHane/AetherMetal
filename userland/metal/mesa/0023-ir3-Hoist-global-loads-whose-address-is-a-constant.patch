@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Fri, 25 Dec 2026 20:00:00 -0500
+Subject: [PATCH] ir3: Hoist global loads whose address is a constant
+
+A load from global memory that ldg.k could copy to the constants was free for
+nir_opt_preamble, so it stayed in the shader for the pass that turns it into
+ldg.k. That pass takes only addresses it can compute in the preamble again.
+An address from push constants, or a pointer that was loaded itself, is not
+one, so neither pass moved the load: every wave of every shader read the
+handles of its textures and samplers from memory.
+
+Call only those loads free that the later pass takes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -183,9 +183,12 @@
+ 
+       case nir_intrinsic_load_global_offset: {
+          /* If we can lower this to ldg.k, that should be preferred as it can
+-          * use shared sources.
++          * use shared sources. That pass only takes addresses it can compute
++          * in the preamble again, which push constants and loaded pointers
++          * are not.
+           */
+-         if (ir3_nir_can_lower_to_ldg_k(intrin))
++         if (ir3_nir_can_lower_to_ldg_k(intrin) &&
++             ir3_def_is_rematerializable_for_preamble(intrin->src[0].ssa, NULL))
+             return 0;
+          return 8;
+       }

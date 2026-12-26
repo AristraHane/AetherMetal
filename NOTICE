@@ -1,0 +1,37 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+AetherMetal: a Metal driver for Qualcomm Adreno GPUs on iOS
+Copyright (c) 2026 yzddmr6 and contributors (TurnipMetal)
+Copyright (c) 2026 @hane.fly and contributors (the changes and additions of this repository)
+
+This project is not affiliated with Apple, Qualcomm, Xiaomi, the Mesa project or upstream TurnipMetal, and none of them endorses it.
+It contains and distributes no files of Apple or Qualcomm.
+
+Licences
+  Original code and userland/metal       BSD-2-Clause-Patent
+  drivers/.../core, gpu_abi.h, ports     MIT
+  drivers/.../kits/AdrenoPM4             MIT
+  Patches to Mesa (userland/metal/mesa)  MIT
+The SPDX identifier in each file, or in the .license file beside it, is authoritative. LICENSES/ holds the texts.
+
+What this is made from
+
+onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos), 99d7077fe9ae0889d7c428395dc91a27b5b6fb83 (v0.15.0):
+  TurnipMetal: userland/metal, drivers/soc/gpu/Sm8750Gpu/{core,kits/AdrenoPM4,gpu_abi.h}, drivers/common/include/SurfacePixels.h,
+  tests/metal, tools/build-support/metal_*.py, pins, docs/upstream. This repository holds them with its changes; upstream's
+  repository at that commit has them as they were. Upstream's own notice, which covers its whole repository and so more than is here, is
+  NOTICE.upstream; where its graphics driver comes from is told by drivers/soc/gpu/Sm8750Gpu/UPSTREAM. In short:
+    Adreno830 (https://github.com/Shad0w23333/Adreno830), 1a1321056ffc5428ae925f4680093718b46ca7c2, MIT: what core/ follows, and the
+      register facts in ports/xnu-sm8850/A830Regs.h
+    AdrenoPM4 (https://github.com/UniXNU/AdrenoPM4), 282606b528b2595bc4274ea7490b62b323f35a5f, MIT: kits/AdrenoPM4
+    UniXNU-xiaomipad8pro (Leo Zhang), BSD-2-Clause-Patent: the driver that upstream's kernel part grew from
+
+Mesa (https://gitlab.freedesktop.org/mesa/mesa), 410402205e4a54f6b596f30afbfa48903b2a574b, MIT: fetched by the build and linked into the
+  driver and its compiler, with the series in userland/metal/mesa. Patches 0001 to 0022 are upstream's; of those, 0006 takes changes
+  of Leo Zhang, 0007 and 0010 of HuJK, and 0007 also of Thxsry, as their Origin: lines tell. 0023 to 0032 are this repository's.
+
+LLVM 21.1.8 (https://github.com/llvm/llvm-project), Apache-2.0 WITH LLVM-exception: fetched by the build, its bitcode reader linked into
+  the shader compiler, unchanged.
+
+Metal, iOS, macOS and iPhone are trademarks of Apple Inc. Adreno and Snapdragon are trademarks of Qualcomm Incorporated. OpenGL is a
+trademark of Hewlett Packard Enterprise.
