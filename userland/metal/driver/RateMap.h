@@ -5,9 +5,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// The rates of a map are the least that an application takes; a GPU may shade more finely. This one shades everything at the full rate, so
-// physical coordinates are screen coordinates: here, in the shaders' own conversions, and in the size of the attachments.
-@interface AdrenoRateMap : NSObject <MTLRasterizationRateMap>
+// Three linear pieces per axis. The last point gives both full extents.
+// This is also the shader parameter buffer, read by mapCoordinates in builtins.cpp.
+struct RatePoint {
+    float screen[2], physical[2];
+};
+
+@interface AdrenoRateMap : NSObject <MTLRasterizationRateMap> {
+@public
+    RatePoint _points[3];
+}
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLRasterizationRateMapDescriptor *)descriptor;
 - (instancetype)init NS_UNAVAILABLE;
 @end

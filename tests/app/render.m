@@ -418,7 +418,115 @@ static GTStatus msaa(NSMutableString *v, int n) {
 }
 T(msaa2) { return msaa(v, 2); }
 T(msaa4) { return msaa(v, 4); }
-T(msaa8) { return msaa(v, 8); }
+static GTStatus color8(NSMutableString *v, MTLPixelFormat fmt) {
+    const simd_float4 p[3] = {{-.9f, -.83f, 0, 1}, {.91f, -.31f, 0, 1}, {-.17f, .93f, 0, 1}};
+    id<MTLTexture> ms = priv(fmt, 64, 8), t = priv(fmt, 64, 1);
+    MTLRenderPipelineDescriptor *d = gt_rpd(@"basic", @"vs_pos", @"fs_color", fmt);
+    d.rasterSampleCount = 8;
+    id<MTLRenderPipelineState> k = gt_rps(d);
+    MTLRenderPassDescriptor *rp = gt_pass(ms, MTLClearColorMake(0, 0, 0, 0));
+    rp.colorAttachments[0].resolveTexture = t;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    id<MTLCommandBuffer> b = [gQ commandBuffer];
+    id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:k];
+    [e setVertexBytes:p length:sizeof p atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    gt_run(b);
+    id<MTLBuffer> raw = gt_buf(NULL, 4096 * 8 * 4), resolved = gt_buf(NULL, 4096 * 16);
+    memset(raw.contents, 0xff, raw.length);
+    gt_kernel(gt_cps(@"views", @"depths"), @[ ms, raw ], MTLSizeMake(64, 64, 1), MTLSizeMake(8, 8, 1));
+    gt_kernel(gt_cps(@"format", @"readf"), @[ t, resolved ], MTLSizeMake(64, 64, 1), MTLSizeMake(8, 8, 1));
+    int h[9] = {0};
+    for (int i = 0; i < 4096; i++) {
+        int n = 0;
+        for (int j = 0; j < 8; j++) {
+            float x = ((float *)raw.contents)[i * 8 + j];
+            NEED(x == 0 || x == 1, @"invalid sample %d", j);
+            n += x == 1;
+        }
+        float q = ((float *)resolved.contents)[4 * i];
+        NEED(fabsf(q - n / 8.f) < .004f, @"bad resolve %d at %d", n, i);
+        ++h[n];
+    }
+    for (int i = 0; i < 9; i++)
+        NEED(h[i] > 5, @"missing level %d", i);
+    return GT_PASS;
+}
+T(position8) { // the samples lie where the pass puts them: an edge at a quarter of each pixel
+    const struct {
+        MTLSamplePosition p[8];
+        int left, top;
+    } all[] = {{{{.0625, .0625}, {.125, .5}, {.1875, .625}, {.125, .75}, {.0625, .375}, {.75, .5}, {.5, .625}, {.875, .875}}, 5, 1},
+               {{{.625, .125}, {.5, .1875}, {.75, .0625}, {.375, .125}, {.4375, .1875}, {.875, .125}, {.5625, .0625}, {.0625, .5}}, 1, 7}};
+    for (int n = 0; n < 2; n++)
+        for (int axis = 0; axis < 2; axis++) {
+            id<MTLTexture> ms = priv(RGBA8, 32, 8), t = priv(RGBA8, 32, 1);
+            MTLRenderPipelineDescriptor *d = gt_rpd(@"basic", @"vs_rect", @"fs_color", RGBA8);
+            d.rasterSampleCount = 8;
+            id<MTLRenderPipelineState> k = gt_rps(d);
+            MTLRenderPassDescriptor *rp = gt_pass(ms, MTLClearColorMake(0, 0, 0, 0));
+            rp.colorAttachments[0].resolveTexture = t;
+            rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+            [rp setSamplePositions:all[n].p count:8];
+            const float edge = (8.25f / 32) * 2 - 1;
+            GRect r = axis ? box(-1, 1, 1, -edge, 1, 1, 1, 1, 0) : box(-1, 1, edge, -1, 1, 1, 1, 1, 0);
+            id<MTLCommandBuffer> b = [gQ commandBuffer];
+            id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:rp];
+            [e setRenderPipelineState:k];
+            rects(e, &r, 1);
+            [e endEncoding];
+            gt_run(b);
+            NSData *q = gt_read(t, 4);
+            const float w = (axis ? all[n].top : all[n].left) / 8.f;
+            gt_px(q, 32, axis ? 5 : 8, axis ? 8 : 5, (float[]){w, w, w, w}, 1, F(@"set %d, axis %d", n, axis));
+            gt_px(q, 32, axis ? 5 : 7, axis ? 7 : 5, (float[]){1, 1, 1, 1}, 0, @"inside");
+            gt_px(q, 32, axis ? 5 : 9, axis ? 9 : 5, (float[]){0, 0, 0, 0}, 0, @"outside");
+        }
+    return GT_PASS;
+}
+T(sample8) {
+    id<MTLTexture> target = priv(RGBA8, 8, 8);
+    MTLRenderPipelineDescriptor *d = gt_rpd(@"views", @"vs_mapped", @"fs_covered", RGBA8);
+    d.rasterSampleCount = 8;
+    id<MTLRenderPipelineState> k = gt_rps(d);
+    id<MTLBuffer> positions = gt_buf(NULL, 8 * sizeof(MTLSamplePosition));
+    memset(positions.contents, 0xff, positions.length);
+    id<MTLCommandBuffer> b = [gQ commandBuffer];
+    id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:gt_pass(target, MTLClearColorMake(0, 0, 0, 0))];
+    [e setRenderPipelineState:k];
+    [e setFragmentBuffer:positions offset:0 atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    gt_run(b);
+    MTLSamplePosition expected[8], *actual = positions.contents;
+    [gDev getDefaultSamplePositions:expected count:8];
+    id<MTLBuffer> samples = gt_buf(NULL, 64 * 8 * sizeof(float));
+    gt_kernel(gt_cps(@"views", @"depths"), @[ target, samples ], MTLSizeMake(8, 8, 1), MTLSizeMake(8, 8, 1));
+    for (unsigned i = 0; i < 8; i++) {
+        NEED(actual[i].x == expected[i].x && actual[i].y == expected[i].y, @"sample %u position (%g,%g) expected (%g,%g)", i, actual[i].x,
+             actual[i].y, expected[i].x, expected[i].y);
+        float value = ((0xa5 >> i) & 1) ? (i + 1) / 8.f : 0;
+        for (unsigned p = 0; p < 64; p++) {
+            float result = ((float *)samples.contents)[p * 8 + i];
+            NEED(fabsf(result - value) < .004f, @"mask pixel %u sample %u got %g expected %g", p, i, result, value);
+        }
+    }
+    return GT_PASS;
+}
+T(msaa8) {
+    msaa(v, 8);
+    sample8(v);
+    const MTLPixelFormat formats[] = {MTLPixelFormatR8Unorm,  RGBA8, MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGB10A2Unorm, MTLPixelFormatRGBA16Float,
+                                      MTLPixelFormatRG32Float};
+    for (unsigned i = 0; i < sizeof formats / sizeof *formats; i++)
+        color8(v, formats[i]);
+    if ([gDev areProgrammableSamplePositionsSupported])
+        position8(v);
+    return GT_PASS;
+}
+
 T(msaa_memoryless) { // samples that never reach memory, with depth
     GRect r[2] = {box(-1, 1, 1, -1, 0, 1, 0, 1, .3f), box(-1, 1, 1, -1, 1, 0, 0, 1, .6f)};
     id<MTLTexture> ms = gt_target(RGBA8, 64, 64, 4, MTLStorageModeMemoryless),
@@ -772,6 +880,35 @@ T(layered) {
               (float[]) { i / 3.f, 1 - i / 3.f, .5f, 1 }, 1, F(@"layer %d", i));
     return GT_PASS;
 }
+T(block_read) {
+    if (@available(iOS 27, macOS 27, *)) {
+        gt_family(MTLGPUFamilyApple7, @"block texture reads");
+        float source[20];
+        for (unsigned i = 0; i < 20; i++)
+            source[i] = i + 1;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:5 height:4 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> input = [gDev newTextureWithDescriptor:td];
+        NEED(input, @"no texture for block reads");
+        [input replaceRegion:MTLRegionMake2D(0, 0, 5, 4) mipmapLevel:0 withBytes:source bytesPerRow:5 * sizeof(float)];
+        id<MTLBuffer> output = gt_buf(NULL, 16 * 5 * sizeof(simd_float4));
+        gt_kernel(gt_cps(@"pairs", @"pairs"), @[ input, output ], MTLSizeMake(16, 1, 1), MTLSizeMake(16, 1, 1));
+        const simd_float4 *p = output.contents;
+        for (int i = 0; i < 16; i++) {
+            const int x = i % 4, y = i / 4, left = MAX(0, x - 1);
+            const int taps[] = {y * 5 + x, y * 5 + x + 1, y * 5 + left, MIN(3, y + 1) * 5 + left, MAX(0, y - 1) * 5 + x + 1};
+            for (unsigned j = 0; j < 5; j++) {
+                const simd_float4 value = p[5 * i + j];
+                NEED(value.x == source[taps[j]] && value.y == 0 && value.z == 0 && value.w == 1, @"block at %d,%d tap %u got %g instead of %g", x, y,
+                     j, value.x, source[taps[j]]);
+            }
+        }
+        SAY(@"horizontal and vertical pairs, signed offsets, clamp to edge");
+        return GT_PASS;
+    }
+    gt_skip(@"needs Metal 4.1");
+}
+
 T(occlusion) {
     MTLRenderPipelineDescriptor *d = gt_rpd(@"basic", @"vs_rect", @"fs_color", RGBA8);
     d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -802,6 +939,21 @@ T(occlusion) {
     gt_run(b);
     uint64_t *p = o.contents;
     NEED(p[0] == 512 && p[1] == 512 && p[2] == 0 && p[3] == 0, @"%llu %llu %llu %llu, not 512 512 0 0", p[0], p[1], p[2], p[3]);
+    if (@available(macOS 26, iOS 26, *)) {
+        rp.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+        b = [gQ commandBuffer];
+        for (int pass = 0; pass < 2; pass++) {
+            e = [b renderCommandEncoderWithDescriptor:rp];
+            [e setRenderPipelineState:k];
+            [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+            rects(e, &a, 1);
+            [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+            rects(e, &c, 1);
+            [e endEncoding];
+        }
+        gt_run(b);
+        NEED(p[0] == 1536 && p[1] == 2560 && !p[2] && !p[3], @"accumulated %llu %llu", p[0], p[1]);
+    }
     return GT_PASS;
 }
 static GTStatus tess(NSMutableString *v, BOOL quad) {
@@ -1094,6 +1246,54 @@ static id<MTLTexture> layers(NSUInteger w, NSUInteger n) {
     d.usage = MTLTextureUsageRenderTarget;
     return [gDev newTextureWithDescriptor:d];
 }
+// Each of eight views goes to a different layer and viewport. The shader starts both indices at one.
+static void amplifyEight(void) {
+    MTLRenderPipelineDescriptor *d = gt_rpd(@"views", @"vs_offsets", @"fs_offsets", RGBA8);
+    d.maxVertexAmplificationCount = 8;
+    d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+    id<MTLRenderPipelineState> pipeline = gt_rps(d);
+    id<MTLTexture> t = layers(64, 9);
+    NEED(t, @"no array target for eight views");
+    MTLRenderPassDescriptor *pass = gt_pass(t, kBlack);
+    pass.renderTargetArrayLength = 9;
+    MTLViewport ports[9];
+    for (int i = 0; i < 9; i++)
+        ports[i] = (MTLViewport){i * 7, 0, 7, 32, 0, 1};
+    MTLVertexAmplificationViewMapping maps[8];
+    for (unsigned i = 0; i < 8; i++)
+        maps[i] = (MTLVertexAmplificationViewMapping){.viewportArrayIndexOffset = (i * 3) % 8, .renderTargetArrayIndexOffset = 7 - i};
+    id<MTLCommandBuffer> b = [gQ commandBuffer];
+    id<MTLRenderCommandEncoder> e = [b renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:pipeline];
+    [e setViewports:ports count:9];
+    [e setVertexAmplificationCount:8 viewMappings:maps];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+
+    // Read a row from every layer, checking the clear colour, the view count and both stages' amplification IDs.
+    id<MTLBuffer> rows = gt_buf(NULL, 9 * 256);
+    id<MTLBlitCommandEncoder> c = [b blitCommandEncoder];
+    for (int layer = 0; layer < 9; layer++)
+        [c copyFromTexture:t
+                         sourceSlice:layer
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 16, 0)
+                          sourceSize:MTLSizeMake(64, 1, 1)
+                            toBuffer:rows
+                   destinationOffset:layer * 256
+              destinationBytesPerRow:256
+            destinationBytesPerImage:256];
+    [c endEncoding];
+    gt_run(b);
+    NSData *pixels = [NSData dataWithBytes:rows.contents length:rows.length];
+    for (int layer = 0; layer < 9; layer++) {
+        int view = 8 - layer, port = 1 + (view * 3) % 8;
+        float idValue = (view + 1) / 16.f;
+        for (int x = 0; x < 64; x++)
+            gt_px(pixels, 64, x, layer, layer && x / 7 == port ? (float[]){idValue, .5f, idValue, 1} : (float[]){0, 0, 0, 1}, 1,
+                  @"amplified viewport and layer");
+    }
+}
 // Every draw twice, to layers and to viewports that the mappings add to the vertex function's own, or that stand alone.
 T(amplify) {
     gt_can(gDev, @selector(supportsVertexAmplificationCount:));
@@ -1169,15 +1369,20 @@ T(amplify) {
                     NEED(abs(g[i] - w[i]) <= 1, @"way %d, layer %d, x %d, channel %d: %d, not %d", way, l, x, i, g[i], w[i]);
             }
     }
-    SAY(@"2 views to layers and to viewports");
+    BOOL eight = [gDev supportsVertexAmplificationCount:8];
+    if (gTry)
+        NEED(eight, @"embedded driver does not advertise eight views");
+    if (eight)
+        amplifyEight();
+    SAY(@"%d views to layers and viewports", eight ? 8 : 2);
     return GT_PASS;
 }
 T(rate_map) { // the screen's coordinates come back, and the pass covers what the map says
     gt_can(gDev, @selector(supportsRasterizationRateMapWithLayerCount:));
     if (![gDev supportsRasterizationRateMapWithLayerCount:1])
         gt_skip(@"supportsRasterizationRateMapWithLayerCount:1 is NO");
-    const float rate[4] = {.5f, 1, 1, .5f};
-    MTLRasterizationRateLayerDescriptor *l = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(4, 4, 0)
+    const float rate[5] = {.5f, .5f, 1, .5f, .5f};
+    MTLRasterizationRateLayerDescriptor *l = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(5, 5, 0)
                                                                                                    horizontal:rate
                                                                                                      vertical:rate];
     const MTLSize screen = MTLSizeMake(256, 256, 0);
@@ -1185,8 +1390,8 @@ T(rate_map) { // the screen's coordinates come back, and the pass covers what th
         [gDev newRasterizationRateMapWithDescriptor:[MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:screen layer:l]];
     NEED(m, @"no map");
     const MTLSize s = [m physicalSizeForLayer:0];
-    NEED(m.screenSize.width == 256 && m.layerCount == 1 && s.width && s.width <= 256 && s.height <= 256, @"%lux%lu for a screen of 256",
-         (unsigned long)s.width, (unsigned long)s.height);
+    NEED(m.screenSize.width == 256 && m.layerCount == 1 && s.width >= 128 && s.height >= 128 && s.width < 256 && s.height < 256,
+         @"%lux%lu for a screen of 256", (unsigned long)s.width, (unsigned long)s.height);
     const MTLCoordinate2D a = {100, 60}, p = [m mapScreenToPhysicalCoordinates:a forLayer:0], c = [m mapPhysicalToScreenCoordinates:p forLayer:0];
     NEED(fabsf(c.x - a.x) < .5f && fabsf(c.y - a.y) < .5f, @"(100, 60) comes back as (%g, %g)", c.x, c.y);
     const MTLSizeAndAlign n = m.parameterBufferSizeAndAlign;
@@ -1209,8 +1414,9 @@ T(rate_map) { // the screen's coordinates come back, and the pass covers what th
         const NSUInteger x = i % 8 * s.width / 8 + 3, y = i / 8 * s.height / 8 + 3;
         const float *g = (float *)r.bytes + (y * 256 + x) * 4;
         const MTLCoordinate2D w = [m mapPhysicalToScreenCoordinates:(MTLCoordinate2D){x + .5f, y + .5f} forLayer:0];
-        NEED(fabsf(g[0] * 255 - w.x) < 1.1f && fabsf(g[1] * 255 - w.y) < 1.1f && g[2] < .6f, @"pixel (%lu, %lu): (%g, %g) not (%g, %g), %g off",
-             (unsigned long)x, (unsigned long)y, g[0] * 255, g[1] * 255, w.x, w.y, g[2]);
+        NEED(fabsf(g[0] * 255 - w.x) < 1.1f && fabsf(g[1] * 255 - w.y) < 1.1f && g[2] < .6f && g[3] < 1.2f,
+             @"pixel (%lu, %lu): (%g,%g) expected (%g,%g), errors %g/%g", (unsigned long)x, (unsigned long)y, g[0] * 255, g[1] * 255, w.x, w.y, g[2],
+             g[3]);
     }
     SAY(@"%lux%lu for 256x256", (unsigned long)s.width, (unsigned long)s.height);
     return GT_PASS;
@@ -1260,8 +1466,10 @@ T(depth_filters) { // the first sample, the least and the greatest, of slopes ac
     const MTLMultisampleDepthResolveFilter filter[3] = {MTLMultisampleDepthResolveFilterSample0, MTLMultisampleDepthResolveFilterMin,
                                                         MTLMultisampleDepthResolveFilterMax};
     for (int m = 0; m < 3; m++)
-        for (int n = 2; n <= 4; n += 2)
+        for (int n = 2; n <= 8; n *= 2)
             for (int f = 0; f < 3; f++) {
+                if (![gDev supportsTextureSampleCount:n])
+                    continue;
                 MTLRenderPipelineDescriptor *d = gt_rpd(@"basic", @"vs_pos", @"fs_color", RGBA8);
                 d.rasterSampleCount = n;
                 d.depthAttachmentPixelFormat = zf[m];
@@ -1308,7 +1516,7 @@ T(depth_filters) { // the first sample, the least and the greatest, of slopes ac
                 }
                 NEED(differ > 400, @"the samples of only %d pixels differ", differ);
             }
-    SAY(@"D32, D16, D32S8 with 2 and 4 samples");
+    SAY(@"D32, D16, D32S8 with supported sample counts");
     return GT_PASS;
 }
 T(stencil_filter) { // the stencil of the sample whose depth was the least or the greatest, of a memoryless texture
@@ -1521,6 +1729,7 @@ const GTest gt_render[] = {{"apple7.interpolant", pull},
                            {"render.pass_chain", pingpong},
                            {"render.parallel", parallel},
                            {"render.layered", layered},
+                           {"apple7.block_read", block_read},
                            {"render.occlusion", occlusion},
                            {"msaa.2x", msaa2},
                            {"msaa.4x", msaa4},

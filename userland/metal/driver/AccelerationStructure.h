@@ -7,6 +7,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// A data-only refit must preserve the order and intersection functions of the existing geometries.
+struct PrimitiveGroup {
+    VkGeometryTypeKHR type;
+    uint32_t count, tableOffset;
+};
+
 // Turnip's own structure, at the start of its memory: a shader takes its address as it takes a buffer's.
 @interface AdrenoAccelerationStructure : AdrenoResource <MTLAccelerationStructureSPI> {
 @public
@@ -16,6 +22,7 @@ NS_ASSUME_NONNULL_BEGIN
     NSUInteger _bytes;
     // Of what it holds once the commands encoded so far have run:
     bool _isOfInstances;
+    std::vector<PrimitiveGroup> _groups;
     AdrenoBuffer *_Nullable _side;                     // its shader::GeometrySide array and the primitives' data
     NSArray *_Nullable _instanced;                     // the structures in it, whose memory its own points to
 }
@@ -29,7 +36,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 // What a descriptor asks to build, in Vulkan's words.
 struct Blueprint {
-    Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevice *device);
+    Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevice *device,
+              MTLAccelerationStructureRefitOptions updates = MTLAccelerationStructureRefitOptionVertexData |
+                                                              MTLAccelerationStructureRefitOptionPerPrimitiveData);
 
     NSString *_Nullable problem = nil;                 // why it can be neither built nor measured
     NSString *_Nullable missing = nil;                 // what it cannot be built without; its sizes need no buffers
@@ -59,7 +68,7 @@ struct Blueprint {
 
 private:
     uint64_t address(id<MTLBuffer> _Nullable buffer, NSUInteger offset);
-    void read(MTLPrimitiveAccelerationStructureDescriptor *descriptor);
+    void read(MTLPrimitiveAccelerationStructureDescriptor *descriptor, MTLAccelerationStructureRefitOptions updates);
     void read(MTLAccelerationStructureTriangleGeometryDescriptor *triangles, VkAccelerationStructureGeometryKHR &geometry);
     void read(MTLAccelerationStructureBoundingBoxGeometryDescriptor *boxes, VkAccelerationStructureGeometryKHR &geometry);
     void readInstances(MTLAccelerationStructureInstanceDescriptorType type, id<MTLBuffer> _Nullable buffer, NSUInteger offset, NSUInteger stride,

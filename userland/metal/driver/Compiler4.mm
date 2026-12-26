@@ -3,6 +3,7 @@
 
 // Resolve the functions in a Metal 4 descriptor before handing the pipeline to Metal's existing compiler.
 #import "Metal4.h"
+#import "Archive4.h"
 #import "FunctionTables.h"
 #import "Pipeline.h"
 
@@ -51,6 +52,7 @@ NSArray<id<MTLFunction>> *binarySources(NSArray<id<MTL4BinaryFunction>> *functio
 namespace {
 
 using Functions = NSArray<id<MTLFunction>>;
+using Archives = NSArray<id<MTLBinaryArchive>>;
 using StageLinks = MTL4PipelineStageDynamicLinkingDescriptor;
 
 id<MTLFunction> resolve(id<MTLDevice> device, MTL4FunctionDescriptor *descriptor, NSError **error);
@@ -199,7 +201,8 @@ MTLPipelineOption reflectionOptions(MTL4PipelineDescriptor *descriptor) {
     return options;
 }
 
-id<MTLRenderPipelineState> tilePipeline(id<MTLDevice> device, MTL4TileRenderPipelineDescriptor *source, StageLinks *dynamic, NSError **error) {
+id<MTLRenderPipelineState> tilePipeline(id<MTLDevice> device, MTL4TileRenderPipelineDescriptor *source, StageLinks *dynamic,
+                                       Archives *archives, MTLPipelineOption options, AdrenoSerializer4 *serializer, NSError **error) {
     MTLTileRenderPipelineDescriptor *tile = [MTLTileRenderPipelineDescriptor new];
     id<MTLFunction> function = resolve(device, source.tileFunctionDescriptor, error);
     if (!function) return nil;
@@ -220,14 +223,18 @@ id<MTLRenderPipelineState> tilePipeline(id<MTLDevice> device, MTL4TileRenderPipe
     tile.requiredThreadsPerThreadgroup = source.requiredThreadsPerThreadgroup;
     for (NSUInteger i = 0; i < 8; i++) {
         MTLPixelFormat format = source.colorAttachments[i].pixelFormat;
-        if (format == MTLPixelFormatUnspecialized) return invalid(error, @"tile pipelines require concrete pixel formats");
-        tile.colorAttachments[i].pixelFormat = format;
+        tile.colorAttachments[i].pixelFormat = format == MTLPixelFormatUnspecialized ? MTLPixelFormatInvalid : format;
     }
-    MTLPipelineOption options = reflectionOptions(source);
+    if (archives.count) tile.binaryArchives = archives;
     MTLRenderPipelineReflection *reflection = nil;
     AdrenoTilePipeline *pipeline = (id)[device newRenderPipelineStateWithTileDescriptor:tile options:options
                                                                            reflection:options ? &reflection : nil error:error];
-    if (pipeline) pipeline->_reflection4 = reflection;
+    if (pipeline) {
+        pipeline->_reflection4 = reflection;
+        pipeline->_descriptor4 = [source copy];
+        [serializer capturePipeline:source translated:tile];
+        pipeline->_linking4 = [dynamic copy];
+    }
     return pipeline;
 }
 
@@ -285,6 +292,8 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
 
 @implementation AdrenoCompiler4 {
     std::atomic<uint64_t> _generation;
+    id<MTLBinaryArchive> _requiredArchive;   // only for direct MTL4Archive lookups
+    AdrenoSerializer4 *_serializer;
 }
 
 // Let the compiler finish any call it already entered, but discard its result and complete the task with an error.
@@ -292,8 +301,30 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
 - (void)cancel { ++_generation; }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTL4CompilerDescriptor *)descriptor {
-    if ((self = [super initWithDevice:device descriptor:descriptor])) [self setLabel:descriptor.label];
+    AdrenoSerializer4 *serializer = (id)descriptor.pipelineDataSetSerializer;
+    if (serializer && (![serializer isKindOfClass:AdrenoSerializer4.class] || serializer.owner != device)) return nil;
+    if (!(self = [super initWithDevice:device descriptor:descriptor])) return nil;
+    if (descriptor.label) [self setLabel:descriptor.label];
+    _serializer = serializer;
     return self;
+}
+
+- (instancetype)initWithDevice:(AdrenoDevice *)device requiringArchive:(id<MTLBinaryArchive>)archive {
+    if ((self = [self initWithDevice:device descriptor:[MTL4CompilerDescriptor new]])) _requiredArchive = archive;
+    return self;
+}
+
+// An ordinary compiler searches in caller order and may compile on a miss. The archive API must never do so.
+- (Archives *)archivesForTask:(MTL4CompilerTaskOptions *)task error:(NSError **)error {
+    if (_requiredArchive) return @[_requiredArchive];
+    if (!task.lookupArchives.count) return @[];
+    NSMutableArray *archives = [NSMutableArray arrayWithCapacity:task.lookupArchives.count];
+    for (AdrenoArchive4 *archive in task.lookupArchives) {
+        if (![archive isKindOfClass:AdrenoArchive4.class] || archive.binaryArchive.device != self.device)
+            return invalid(error, @"lookup archive from another device");
+        [archives addObject:archive.binaryArchive];
+    }
+    return archives;
 }
 
 - (id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor error:(NSError **)error {
@@ -312,6 +343,8 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
 - (id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
                                      compilerTaskOptions:(MTL4CompilerTaskOptions *)options
                                                    error:(NSError **)error {
+    // The archives contain linked pipelines only. A standalone function always takes the miss path.
+    if (![self archivesForTask:options error:error]) return nil;
     id<MTLFunction> source = resolve(self.device, descriptor.functionDescriptor, error);
     if (!source) return nil;
     if (source.functionType != MTLFunctionTypeVisible && source.functionType != MTLFunctionTypeIntersection)
@@ -321,6 +354,7 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
     binary->_function = source;
     binary.binaryName = descriptor.name ?: source.name;
     binary.pipelineIndependent = (descriptor.options & MTL4BinaryFunctionOptionPipelineIndependent) != 0;
+    [_serializer captureFunction:descriptor];
     return binary;
 }
 
@@ -334,7 +368,10 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
                                                 compilerTaskOptions:(MTL4CompilerTaskOptions *)taskOptions
                                                               error:(NSError **)error {
     id<MTLDevice> device = self.device;
+    Archives *archives = [self archivesForTask:taskOptions error:error];
+    if (!archives) return nil;
     MTLComputePipelineDescriptor *kernel = [MTLComputePipelineDescriptor new];
+    if (archives.count) kernel.binaryArchives = archives;
     kernel.computeFunction = resolve(device, descriptor.computeFunctionDescriptor, error);
     if (!kernel.computeFunction) return nil;
     MTLLinkedFunctions *linked = linkStage(device, descriptor.staticLinkingDescriptor, dynamic, error);
@@ -357,10 +394,16 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
         kernel.optimizeForPersistentKernel = descriptor.optimizeForPersistentKernel;
     }
     MTLPipelineOption options = reflectionOptions(descriptor);
+    if (_requiredArchive) options |= MTLPipelineOptionFailOnBinaryArchiveMiss;
     MTLComputePipelineReflection *reflection = nil;
     AdrenoComputePipeline *pipeline = (id)[device newComputePipelineStateWithDescriptor:kernel options:options
                                                                             reflection:options ? &reflection : nil error:error];
-    if (pipeline) pipeline->_reflection4 = reflection;
+    if (pipeline) {
+        [_serializer capturePipeline:descriptor translated:kernel];
+        pipeline->_reflection4 = reflection;
+        pipeline->_descriptor4 = [descriptor copy];
+        pipeline->_linking4 = [dynamic copy];
+    }
     return pipeline;
 }
 
@@ -375,7 +418,10 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
                                                             error:(NSError **)error {
     id<MTLDevice> device = self.device;
     MTLPipelineOption options = reflectionOptions(descriptor);
+    if (_requiredArchive) options |= MTLPipelineOptionFailOnBinaryArchiveMiss;
     MTLRenderPipelineReflection *reflection = nil;
+    Archives *archives = [self archivesForTask:taskOptions error:error];
+    if (!archives) return nil;
     AdrenoRenderPipeline *pipeline;
     if ([descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
         MTL4RenderPipelineDescriptor *source = (MTL4RenderPipelineDescriptor *)descriptor;
@@ -394,7 +440,9 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
             render.maxVertexCallStackDepth = vertex.maxCallStackDepth;
         }
         if (!rasterization(device, source, render, dynamic.fragmentLinkingDescriptor, error)) return nil;
+        if (archives.count) render.binaryArchives = archives;
         pipeline = (id)[device newRenderPipelineStateWithDescriptor:render options:options reflection:options ? &reflection : nil error:error];
+        if (pipeline) [_serializer capturePipeline:descriptor translated:render];
     } else if ([descriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
         MTL4MeshRenderPipelineDescriptor *source = (MTL4MeshRenderPipelineDescriptor *)descriptor;
         MTLMeshRenderPipelineDescriptor *mesh = [MTLMeshRenderPipelineDescriptor new];
@@ -430,11 +478,16 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
         mesh.payloadMemoryLength = source.payloadMemoryLength;
         mesh.maxTotalThreadgroupsPerMeshGrid = source.maxTotalThreadgroupsPerMeshGrid;
         if (!rasterization(device, source, mesh, dynamic.fragmentLinkingDescriptor, error)) return nil;
+        if (archives.count) mesh.binaryArchives = archives;
         pipeline = (id)[device newRenderPipelineStateWithMeshDescriptor:mesh options:options reflection:options ? &reflection : nil error:error];
+        if (pipeline) [_serializer capturePipeline:descriptor translated:mesh];
     } else if ([descriptor isKindOfClass:MTL4TileRenderPipelineDescriptor.class]) {
-        return tilePipeline(device, (MTL4TileRenderPipelineDescriptor *)descriptor, dynamic.tileLinkingDescriptor, error);
+        return tilePipeline(device, (MTL4TileRenderPipelineDescriptor *)descriptor, dynamic.tileLinkingDescriptor,
+                            archives, options, _serializer, error);
     } else return invalid(error, @"unknown render pipeline descriptor");
     if (pipeline) {
+        pipeline->_inheritsColorMap = [(MTL4RenderPipelineDescriptor *)descriptor colorAttachmentMappingState] ==
+                                      MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
         pipeline->_reflection4 = reflection;
         pipeline->_descriptor4 = [descriptor copy];
         pipeline->_linking4 = [dynamic copy];
@@ -445,8 +498,24 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
 - (id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
                                                                         pipeline:(id<MTLRenderPipelineState>)pipeline
                                                                            error:(NSError **)error {
+    if ([pipeline isKindOfClass:AdrenoTilePipeline.class] && pipeline.device == self.device &&
+        [descriptor isKindOfClass:MTL4TileRenderPipelineDescriptor.class]) {
+        AdrenoTilePipeline *base = (AdrenoTilePipeline *)pipeline;
+        MTL4TileRenderPipelineDescriptor *copy = [base->_descriptor4 copy];
+        MTL4TileRenderPipelineDescriptor *values = (MTL4TileRenderPipelineDescriptor *)descriptor;
+        bool changed = false;
+        for (NSUInteger i = 0; i < 8; i++) {
+            if (copy.colorAttachments[i].pixelFormat != MTLPixelFormatUnspecialized) continue;
+            MTLPixelFormat format = values.colorAttachments[i].pixelFormat;
+            copy.colorAttachments[i].pixelFormat = format == MTLPixelFormatUnspecialized ? MTLPixelFormatInvalid : format;
+            changed = true;
+        }
+        if (!changed) return invalid(error, @"the tile pipeline has no unspecialized state");
+        return tilePipeline(self.device, copy, base->_linking4, nil, reflectionOptions(copy), _serializer, error);
+    }
     AdrenoRenderPipeline *base = (AdrenoRenderPipeline *)pipeline;
-    if (![base isKindOfClass:AdrenoRenderPipeline.class] || base.device != self.device || ![descriptor isKindOfClass:base->_descriptor4.class])
+    if (![base isKindOfClass:AdrenoRenderPipeline.class] || base.device != self.device || !base->_descriptor4 ||
+        ![descriptor isKindOfClass:base->_descriptor4.class])
         return invalid(error, @"the pipeline and specialization descriptor do not match");
     // Both render and mesh descriptors have this same array. Leave every fixed property of the base intact.
     MTL4PipelineDescriptor *copy = [base->_descriptor4 copy];
@@ -460,7 +529,15 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
 
 - (id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
                                                                                error:(NSError **)error {
-    return invalid(error, @"machine learning pipelines are not supported on this device");
+    // The Metal framework owns the executable in a .mtlpackage. Let it specialize the
+    // network and produce the matching reflected bindings, including dynamic input shapes.
+    if (![descriptor.machineLearningFunctionDescriptor isKindOfClass:MTL4LibraryFunctionDescriptor.class])
+        return invalid(error, @"a machine learning pipeline requires a library function");
+    auto *function = (MTL4LibraryFunctionDescriptor *)descriptor.machineLearningFunctionDescriptor;
+    if (!function.name.length || function.library.device != self.device ||
+        ![function.library respondsToSelector:@selector(executableWithDeviceSelection:)])
+        return invalid(error, @"a machine learning pipeline requires a model library on this device");
+    return [super newMachineLearningPipelineStateWithDescriptor:descriptor error:error];
 }
 
 // Snapshot all mutable inputs before returning the task to the caller.

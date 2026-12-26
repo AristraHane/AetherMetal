@@ -37,9 +37,13 @@ public:
         _changed = true;
     }
     // What a function takes in place of a buffer.
-    void setTextureSlot(uint32_t slot, NSUInteger index) {
+    void setTextureSlot(uint32_t slot, NSUInteger index, AdrenoTextureViewSlot *_Nullable entry = nil) {
         setTexture(nil, index);
         _slots[index] = slot;
+        if (entry) {
+            if (!_poolEntries) _poolEntries = [NSMutableDictionary new];
+            _poolEntries[@(index)] = entry;
+        }
     }
     // All that an argument table can hold, of OTHER; the threadgroup memory stays.
     void takeBindings(const StageArguments &other, Upkeep &upkeep) {
@@ -51,6 +55,15 @@ public:
         std::copy_n(other._slots, 128, _slots);
         std::copy_n(other._samplers, 16, _samplers);
         _coded = other._coded;
+        // Pool IDs select the pool descriptor. Keep the view as well for hazard tracking and texture conversions.
+        for (NSNumber *key in other._poolEntries) {
+            AdrenoTextureViewSlot *entry = other._poolEntries[key];
+            AdrenoTexture *view = entry.texture;
+            upkeep.retain((id)entry);
+            if (view) upkeep.retain(view);
+            setTexture(view, key.unsignedIntegerValue);
+            _slots[key.unsignedIntegerValue] = entry.slot;
+        }
         _changed = true;
     }
     void setAddress(uint64_t address, AdrenoMemory *_Nullable memory, NSUInteger index) {
@@ -59,6 +72,7 @@ public:
     }
     void setStride(NSUInteger stride, NSUInteger index) { _buffers[index].stride = uint32_t(stride); }
     void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) {
+        if (_poolEntries) [_poolEntries removeObjectForKey:@(index)];
         _textures[index] = texture;
         _slots[index] = 0;
         if (index < 64) {
@@ -99,7 +113,8 @@ public:
         for (int half = 0; half < 2; half++)
             forEachBit(arguments.textures[half], [&](unsigned i) {
                 const AdrenoTexture *texture = _textures[64 * half + i];
-                *word++ = texture ? texture->_slot : _slots[64 * half + i];
+                const uint32_t slot = _slots[64 * half + i];
+                *word++ = slot || !texture ? slot : texture->_slot;
             });
         for (int half = 0; half < 2; half++)
             forEachBit(arguments.writtenTextures[half], [&](unsigned i) {
@@ -160,6 +175,7 @@ private:
 
     BoundBuffer _buffers[31] = {};
     AdrenoTexture *__unsafe_unretained _Nullable _textures[128] = {};
+    NSMutableDictionary<NSNumber *, AdrenoTextureViewSlot *> *_Nullable _poolEntries = nil;
     uint32_t _slots[128] = {};                          // of textures known by their names alone, which an argument table has
     uint32_t _samplers[16] = {};
     uint32_t _threadgroupBytes[31] = {};

@@ -154,9 +154,7 @@ struct Binding {
 // ---- state
 
 - (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)mapping {
-    if (!mapping) return;
-    for (NSUInteger i = 0; i < 8; i++)
-        if ([mapping getPhysicalIndexForLogicalIndex:i] != i) return [_encoder refuse:_cmd];
+    [_encoder setColorAttachmentMap:mapping];
 }
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
     if (index >= 8) return [_encoder refuse:_cmd];

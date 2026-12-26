@@ -2,6 +2,7 @@
 #import "Buffer.h"
 #import "Heap.h"
 #import "Texture.h"
+#import "Tensor.h"
 
 #include <memory>
 #include <vector>
@@ -242,6 +243,8 @@ struct BufferPages {
 }
 
 REFUSED_OBJECT(newTiledTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow)
-REFUSED_OBJECT(newTensorWithDescriptor:(id)descriptor offset:(NSUInteger)offset error:(NSError **)error)
+- (id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor offset:(NSUInteger)offset error:(NSError **)error {
+    return [[AdrenoTensor alloc] initWithDevice:_device descriptor:descriptor buffer:self offset:offset attachments:nil error:error];
+}
 
 @end

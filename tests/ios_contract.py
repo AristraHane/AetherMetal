@@ -11,6 +11,11 @@ import driver_contract as d
 
 d.METAL, d.TOOLS = 'Metal.framework/Metal', 'MetalTools.framework/MetalTools'
 d.OBJECTS.update({
+    'AdrenoTextureViewPool': ('NSObject', 'MTLTextureViewPool'),
+    'AdrenoMLEncoder4': ('NSObject', 'MTL4MachineLearningCommandEncoder'),
+    'AdrenoTensor': ('_MTLResource', 'MTLTensor'),
+    'AdrenoArchive4': ('_MTLObjectWithLabel', 'MTL4Archive'),
+    'AdrenoSerializer4': ('_MTL4PipelineDataSetSerializer', 'MTL4PipelineDataSetSerializer'),
     'AdrenoCompiler4': ('_MTL4Compiler', 'MTL4CompilerSPI'),
     'AdrenoCompilerTask': ('_MTL4CompilerTask', 'MTL4CompilerTaskSPI'),
     'AdrenoBinaryFunction': ('_MTL4BinaryFunction', 'MTL4BinaryFunctionSPI'),
@@ -22,6 +27,8 @@ d.OBJECTS.update({
     'AdrenoRenderEncoder4': ('_MTL4RenderCommandEncoder', 'MTL4RenderCommandEncoderSPI'),
     'AdrenoComputeEncoder4': ('_MTL4ComputeCommandEncoder', 'MTL4ComputeCommandEncoderSPI'),
 })
+
+d.PARENTS['AdrenoTensor'] = ['AdrenoResource']
 
 # The upstream exclusions describe macOS. Remove desktop-only and already implemented selectors on iOS.
 for owner, selectors in {

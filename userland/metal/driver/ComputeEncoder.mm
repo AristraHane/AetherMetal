@@ -232,6 +232,67 @@
     [self dispatch:dispatch indirect:indirect];
 }
 
+// MTLDispatchThreadsIndirectArguments contains both the grid and the group dimensions. Neither is available to the CPU.
+// Reuse the command patch shader to set the grid, the partial last group, and the driver's workgroup parameters together.
+- (void)dispatchThreadsAtAddress:(MTLGPUAddress)address {
+    static_assert(sizeof(MTLDispatchThreadsIndirectArguments) == sizeof(shader::CommandSlot::numbers));
+    if (!_pipeline || !address || address % 4) return [_owner fail:@"invalid indirect thread dispatch"];
+    adreno::Device *gpu = _device->_gpu;
+    if (!adreno::canPatchCommands(gpu)) return [_owner failWithoutMemoryFor:@"indirect dispatch pipeline"];
+    AdrenoComputePipeline *kernel = [_pipeline pipelineForCodedTextures:_arguments.coded(_pipeline->_kernel.arguments) in:_owner];
+    if (!kernel) return;
+    const auto &stage = kernel->_kernel;
+    const auto &used = stage.arguments;
+    _arguments.forEachCopy(used, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { [self refresh:texture written:written]; });
+    Upkeep &upkeep = _owner->_upkeep;
+    upkeep.retain(kernel);
+    const uint32_t declared = (kernel->_threadgroupBytes + 15) & ~15u;
+    uint32_t shared = declared + _arguments.threadgroupBytes(used);
+    const MTLSize required = kernel->_requiredThreads;
+    if (used.imageblock) {
+        _block = {.address = shared, .bytes = stage.imageblockBytes,
+                  .size = {_imageblock[0] ?: uint32_t(required.width), _imageblock[1] ?: uint32_t(required.height)}};
+        if (!_block.size[0] || !_block.size[1]) return [_owner fail:@"indirect dispatch needs explicit imageblock dimensions"];
+        shared += _block.size[0] * _block.size[1] * _block.bytes;
+    }
+    if (shared > _device.maxThreadgroupMemoryLength) return [_owner fail:@"indirect dispatch exceeds threadgroup memory"];
+    const shader::CommandSlot slot = {.kind = shader::CommandSlot::DispatchThreads};
+    const auto head = upkeep.copy(&slot, sizeof slot);
+    const uint64_t arguments = _arguments.write(upkeep, stage, &_grid, declared, nullptr, 0, &_block);
+    constexpr size_t wordBytes = (4 * shader::dispatchWords + 15) & ~15u;
+    const auto packet = upkeep.allocate(wordBytes + adreno::driverParameterBytes);
+    if (!packet.contents || !head.contents) return;
+    alignas(16) uint32_t words[(wordBytes + adreno::driverParameterBytes) / 4] = {};
+    const uint32_t mode = adreno::prepareDispatch(gpu, kernel->_pipeline, words, reinterpret_cast<char *>(words) + wordBytes);
+    memcpy(packet.contents, words, sizeof words);
+    const shader::CommandPatch patch = {
+        .slot = head.address, .records = {arguments}, .out = packet.address,
+        .driverParameters = packet.address + wordBytes, .dispatchParameters = address,
+        .declaredBytes = shared, .grid = used.readsGrid ? used.gridOffset() : 0,
+        .threads = {uint32_t(required.width), uint32_t(required.height), uint32_t(required.depth)},
+        .leastThreads = 1, .mostThreads = uint32_t(kernel.maxTotalThreadsPerThreadgroup), .constantMode = mode,
+    };
+    const auto step = upkeep.copy(&patch, sizeof patch);
+    if (!step.contents) return;
+    Hazards &hazards = _owner->_hazards;
+    if (_type == MTLDispatchTypeSerial) hazards.beginScope();
+    record(_commands, hazards.take());
+    adreno::patchCommands(gpu, _commands, step.address, 1);
+    hazards.beginScope();
+    hazards.wait(bit(UnitCompute), bit(UnitCommand) | bit(UnitCompute));
+    _arguments.forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
+        hazards.access(memory, bit(UnitCompute), written ? bit(UnitCompute) : 0);
+    });
+    hazards.access(_indirect);
+    record(_commands, hazards.take());
+    vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->_pipeline);
+    vkCmdPushConstants(_commands, gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
+                       sizeof arguments, &arguments);
+    adreno::dispatchEncoded(_commands, packet.address, packet.address + wordBytes);
+    _bound = nil;
+    _arguments.rewrite();
+}
+
 // Commands that the GPU encoded, or chooses from: one dispatch for each kernel that each of them could have. A step ahead of them has the
 // dispatches do what the commands say, see shader::CommandPatch.
 - (void)record:(AdrenoIndirectCommands *)commands

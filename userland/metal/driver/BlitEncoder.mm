@@ -5,6 +5,7 @@
 #import "IndirectCommands.h"
 #import "RenderEncoder.h"
 #import "Texture.h"
+#import "Tensor.h"
 
 #include "../backend/time_rows.h"
 
@@ -84,6 +85,22 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
 }
 
 // ---- buffers
+
+- (void)copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents *)from sourceDimensions:(MTLTensorExtents *)size
+              toTensor:(id<MTLTensor>)target destinationOrigin:(MTLTensorExtents *)to destinationDimensions:(MTLTensorExtents *)extent {
+    [self copyFromTensor:source sourceOrigin:from sourceDimensions:size sourcePlane:MTLTensorPlaneTypeData
+                toTensor:target destinationOrigin:to destinationDimensions:extent destinationPlane:MTLTensorPlaneTypeData];
+}
+- (void)copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents *)from sourceDimensions:(MTLTensorExtents *)size
+           sourcePlane:(MTLTensorPlaneType)plane toTensor:(id<MTLTensor>)target destinationOrigin:(MTLTensorExtents *)to
+ destinationDimensions:(MTLTensorExtents *)extent destinationPlane:(MTLTensorPlaneType)targetPlane {
+    if (!copyTensor(self, _owner->_device, source, from, size, plane, target, to, extent, targetPlane))
+        [_owner fail:@"invalid tensor copy or insufficient memory for overlapping slices"];
+}
+- (void)copyFromTensor:(id)source sourceSlice:(MTLTensorSlice)src toTensor:(id)target destinationSlice:(MTLTensorSlice)dst {
+    [self copyFromTensor:source sourceOrigin:src.origin sourceDimensions:src.dimensions
+                toTensor:target destinationOrigin:dst.origin destinationDimensions:dst.dimensions];
+}
 
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
@@ -393,10 +410,5 @@ REFUSED(getTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)regio
                    resetCounters:(BOOL)reset countersBuffer:(id<MTLBuffer>)buffer countersBufferOffset:(NSUInteger)offset)
 REFUSED(resetTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)level slice:(NSUInteger)slice)
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
-REFUSED(copyFromTensor:(id)source sourceOrigin:(id)sourceOrigin sourceDimensions:(id)sourceDimensions toTensor:(id)destination
-     destinationOrigin:(id)origin destinationDimensions:(id)dimensions)
-REFUSED(copyFromTensor:(id)source sourceOrigin:(id)sourceOrigin sourceDimensions:(id)sourceDimensions sourcePlane:(NSInteger)sourcePlane
-              toTensor:(id)destination destinationOrigin:(id)origin destinationDimensions:(id)dimensions destinationPlane:(NSInteger)plane)
-REFUSED(copyFromTensor:(id)source sourceSlice:(MTLTensorSlice)sourceSlice toTensor:(id)destination destinationSlice:(MTLTensorSlice)destinationSlice)
 
 @end

@@ -206,6 +206,8 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
     flags |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (may(usage, MTLTextureUsageShaderWrite) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (_codedRows) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
+    // An unspecified Metal usage does not require multisampled storage images.
+    if (_shape.samples > 1 && usage == MTLTextureUsageUnknown) flags &= ~VK_IMAGE_USAGE_STORAGE_BIT;
     return flags;
 }
 
@@ -238,6 +240,14 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
     const bool is3D = _shape.type == MTLTextureType3D;
     const bool is1D = _shape.type == MTLTextureType1D || _shape.type == MTLTextureType1DArray;
     VkImageUsageFlags usage = self.imageUsage;
+    if (_shape.samples > 1) {
+        if (![_device supportsTextureSampleCount:_shape.samples]) return false;
+        // Turnip advertises 8x per attachment format. Never submit a 128-bit or storage image as eight samples.
+        if (_shape.samples == 8 && (format::info(_shape.pixelFormat).blockBytes > 8 || _compressed || _shape.isCube() ||
+                                    (usage & VK_IMAGE_USAGE_STORAGE_BIT) || !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))))
+            return false;
+    }
     // The memory of a copy is out of the CPU's reach, which has the rows themselves.
     _hostTransfer = !layout && !_copied && self.storageMode != MTLStorageModePrivate && self.storageMode != MTLStorageModeMemoryless &&
                     !may(_shape.usage, MTLTextureUsageRenderTarget) && _shape.samples == 1 &&
@@ -570,7 +580,16 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
                       range:(VkImageSubresourceRange)range
                     swizzle:(MTLTextureSwizzleChannels)swizzle
                       usage:(VkImageUsageFlags)usage __attribute__((objc_direct)) {
-    const VkImageViewUsageCreateInfo only = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = usage};
+    // Both APIs place the clamp in the image's mip chain. Keep attachment and writable views independent.
+    const VkImageViewMinLodCreateInfoEXT lod = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT,
+        .minLod = std::min(_minLOD + float(_parent ? _parent->_firstLevel : 0), float(range.baseMipLevel + range.levelCount - 1)),
+    };
+    const VkImageViewUsageCreateInfo only = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+        .pNext = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) && lod.minLod > range.baseMipLevel ? &lod : nullptr,
+        .usage = usage,
+    };
     const VkImageViewCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .pNext = &only,
@@ -710,7 +729,8 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
 
 // ---- views
 
-- (instancetype)initAsViewOf:(AdrenoTexture *)parent shape:(const TextureShape &)shape level:(NSUInteger)level slice:(NSUInteger)slice {
+- (instancetype)initAsViewOf:(AdrenoTexture *)parent shape:(const TextureShape &)shape
+                       level:(NSUInteger)level slice:(NSUInteger)slice minLOD:(float)minLOD {
     self = [self initWithDevice:parent->_device memory:parent->_memory shape:shape options:parent->_options];
     _parent = parent;
     _image = parent->_image;
@@ -718,6 +738,7 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
     _heapOffset = parent->_heapOffset;
     _heapBytes = parent->_heapBytes;
     _firstLevel = parent->_firstLevel + level;
+    _minLOD = minLOD;
     _firstSlice = parent->_firstSlice + slice;
     _plane = parent->_plane;
     _buffer = parent->_buffer;
@@ -748,8 +769,14 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
                                     textureType:(MTLTextureType)type
                                          levels:(NSRange)levels
                                          slices:(NSRange)slices
-                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
-    if (!_image || !levels.length || !slices.length || NSMaxRange(levels) > _shape.levels || NSMaxRange(slices) > _shape.slices()) {
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle
+                                         minLOD:(float)minLOD {
+    if (!(minLOD >= 0) || (minLOD && !_device->_gpu->textureViewMinLOD)) {
+        logRefusal(@"unsupported minimum LOD for a texture view");
+        return nil;
+    }
+    if (!_image || !levels.length || !slices.length || levels.location >= _shape.levels || levels.length > _shape.levels - levels.location ||
+        slices.location >= _shape.slices() || slices.length > _shape.slices() - slices.location) {
         logRefusal(@"a view of a texture buffer, or of levels or slices that the texture does not have");
         return nil;
     }
@@ -772,7 +799,15 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
     shape.levels = levels.length;
     shape.layers = slices.length / shape.faces();
     shape.swizzle = compose(swizzle, _shape.swizzle);
-    return [[AdrenoTexture alloc] initAsViewOf:self shape:shape level:levels.location slice:slices.location];
+    return [[AdrenoTexture alloc] initAsViewOf:self shape:shape level:levels.location slice:slices.location minLOD:minLOD];
+}
+
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)type
+                                         levels:(NSRange)levels
+                                         slices:(NSRange)slices
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    return [self newTextureViewWithPixelFormat:pixelFormat textureType:type levels:levels slices:slices swizzle:swizzle minLOD:0];
 }
 
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
@@ -794,7 +829,8 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
                                    textureType:descriptor.textureType
                                         levels:descriptor.levelRange
                                         slices:descriptor.sliceRange
-                                       swizzle:descriptor.swizzle];
+                                       swizzle:descriptor.swizzle
+                                        minLOD:[descriptor respondsToSelector:@selector(minLOD)] ? descriptor.minLOD : 0];
 }
 
 // ---- the CPU's access, see Texture+Bytes.mm
@@ -838,6 +874,7 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
 - (NSUInteger)numFaces { return _shape.faces(); }
 - (MTLTextureUsage)usage { return _shape.usage; }
 - (MTLTextureSwizzleChannels)swizzle { return _shape.swizzle; }
+- (float)minLOD { return _minLOD; }
 - (BOOL)allowGPUOptimizedContents { return _shape.optimizedContents; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (BOOL)isCompressed { return NO; }                    // as another process would have to know to read it

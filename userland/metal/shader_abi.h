@@ -81,6 +81,17 @@ struct TessellationFactors {
     uint64_t controlPointIndices;  // of drawIndexedPatches: an address
 };
 
+// A tensor's resource ID is the address of this immutable descriptor. Strides count elements.
+// A plane with no address is absent. The first is the data, the second its optional scales.
+struct Tensor {
+    struct Plane {
+        uint64_t address, extent[16], stride[16];
+        uint32_t elementBits, dataType;
+    };
+    Plane planes[2];
+    uint32_t rank;
+};
+
 // What a compute function asks about its dispatch.
 struct Grid {
     uint32_t threads[3];           // zero for a grid of whole threadgroups
@@ -208,6 +219,7 @@ struct CommandPatch {
     uint64_t fetches;                                  // draws: the packets of the vertex buffers
     uint64_t indexBase;                                // draws: the index buffer that is bound
     uint64_t driverParameters;                         // dispatches: an ir3_driver_params_cs, or zero
+    uint64_t dispatchParameters;                       // address of six indirect dispatch words, or zero for an ICB
     uint32_t index;                                    // in the command buffer
     uint32_t variants;                                 // draws: those there are
     uint32_t buffers[2], settable[2];                  // of each record: those it has, and those the command sets
@@ -229,12 +241,15 @@ constexpr uint32_t pushConstantBytes = 16;
 // on top of the viewport and the layer that the vertex function chose. The encoder draws once for each view.
 struct View { uint32_t id, count, viewport, layer; };
 constexpr uint32_t viewOffset = pushConstantBytes;
-constexpr uint32_t mostViews = 2;
+constexpr uint32_t mostViews = 8;
 constexpr uint32_t pushConstantBytesFor(unsigned amplification) { return pushConstantBytes + (amplification > 1 ? sizeof(View) : 0); }
 constexpr uint32_t recordAddressOffset(Stage stage) { return stage == Stage::Fragment ? 8 : 0; }
 
 // One heap of 64-byte descriptors holds every texture and sampler of the process; MTLResourceID is the slot. A texture is a slot to
 // sample or read, followed by one to write each of the levels it was made to be written at. Those show a cube as an array of its faces.
+// Metal permits baseResourceID + index for a pool. Its IDs count aligned groups of descriptors, not individual slots.
+constexpr uint32_t poolTextureBit = 1u << 31, poolTextureShift = 4, poolTextureStride = 1u << poolTextureShift;
+constexpr uint32_t poolTextureID(uint32_t slot) { return poolTextureBit | (slot >> poolTextureShift); }
 constexpr uint32_t heapSlotBytes = 64;
 constexpr uint32_t writableSlot(uint32_t texture, uint32_t level = 0) { return texture + 1 + level; }
 

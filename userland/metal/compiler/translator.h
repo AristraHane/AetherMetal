@@ -95,7 +95,12 @@ public:
     void fill(const llvm::Value *to, uint8_t byte, uint64_t bytes, unsigned align);
 
     // stage_io.cpp
-    nir_def *heapSlot(const llvm::Value *resource) { return nir_u2u32(&b, def(resource)); }
+    nir_def *heapSlot(const llvm::Value *resource) {
+        nir_def *id = nir_u2u32(&b, def(resource));
+        // A pool ID counts groups of slots. The shift also discards the tag bit.
+        static_assert(shader::poolTextureBit == 1u << 31);
+        return nir_bcsel(&b, nir_ilt(&b, id, nir_imm_int(&b, 0)), nir_ishl_imm(&b, id, shader::poolTextureShift), id);
+    }
     nir_def *recordWords(uint32_t offset, unsigned words) { return loadRecord(&b, entry.stage, offset, words); }
     nir_def *view(uint32_t member);                    // of a shader::View
     nir_def *systemValue(llvm::StringRef kind);        // null when no such kind exists in this stage

@@ -22,6 +22,7 @@ struct Device {
     VkDevice handle;
     VkPipelineLayout layout;                           // of every pipeline: the heap and the push constants of shader_abi.h
     Limits limits;
+    bool textureViewMinLOD = false;
 };
 
 // The process's device, opened on the first call; null when the kernel has none.
@@ -82,9 +83,13 @@ size_t bindBufferTiles(VkBuffer, uint32_t tileBytes, uint32_t first, std::span<c
 // in, since a shader may try. The heap keeps no view.
 constexpr uint32_t maxLevels = 15;
 uint32_t reserveTexture(Device *, uint32_t writableLevels);
+uint32_t reserveTexturePool(Device *, uint32_t entries);
+void releaseTexturePool(Device *, uint32_t base, uint32_t entries);
 uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
 void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
+// Copy the whole texture descriptor, including its writable levels, into a slot reserved for maxLevels. A zero source clears it.
+void copyTextureSlot(Device *, uint32_t destination, uint32_t source);
 void releaseSlot(Device *, uint32_t slot);
 
 // ---- shaders
@@ -117,7 +122,7 @@ void dispatch(VkCommandBuffer, const Dispatch &);
 // Of InstanceRows: Instances writes what a build reads, UserIDs adds to the structure what the build left out. WIDTH is the number there
 // are at most. Matrix writes one matrix of three rows of 4 from one of Metal's.
 // Times turns WIDTH timestamps into nanoseconds, given TimeRows. Samples resolves depth and stencil, given SampleRows.
-enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples };
+enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples, Visibility, Count };
 bool canConvert(Device *);                             // before convert; false when there is no memory for its pipelines
 void convert(Device *, VkCommandBuffer, Conversion, uint64_t rows, uint32_t width, uint32_t height);
 

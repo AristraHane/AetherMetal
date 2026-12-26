@@ -86,7 +86,8 @@ T(m4_indirect) {
     NEED(task && !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), @"no compiler callback");
     [task waitUntilCompleted];
     NEED(pipeline && task.status == MTL4CompilerTaskStatusFinished, @"async pipeline: %@", failure);
-    uint32_t groups[] = { 3, 1, 1 };
+    // Both indirect records are written on the GPU. The second grid has a partial final group.
+    uint32_t groups[] = { 3, 1, 1, 37, 1, 1, 16, 1, 1 };
     id<MTLBuffer> src = gt_buf(groups, sizeof groups), grid = gt_buf(NULL, 64), data = gt_buf(NULL, 1024);
     begin4(&t, @[src, grid, data]);
     id<MTL4ComputeCommandEncoder> e = [t.buffer computeCommandEncoder];
@@ -98,6 +99,8 @@ T(m4_indirect) {
     [e barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [t.table setAddress:data.gpuAddress + 256 atIndex:0];
     [e dispatchThreadgroupsWithIndirectBuffer:grid.gpuAddress + 16 threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    [t.table setAddress:data.gpuAddress + 512 atIndex:0];
+    [e dispatchThreadsWithIndirectBuffer:grid.gpuAddress + 28];
     [e endEncoding];
     [t.buffer endCommandBuffer];
     run4(t.queue, t.buffer);
@@ -106,7 +109,9 @@ T(m4_indirect) {
         NEED(p[i] == (i < 16 ? -17-i : 0), @"before copy [%d] = %d", i, p[i]);
         NEED(p[i+64] == (i < 48 ? -17-i : 0), @"indirect [%d] = %d", i, p[i+64]);
     }
-    SAY(@"async specialization, compute / copy / indirect compute");
+    for (int i = 0; i < 64; i++)
+        NEED(p[i+128] == (i < 37 ? -17-i : 0), @"indirect threads [%d] = %d", i, p[i+128]);
+    SAY(@"async specialization, compute / copy / indirect groups and threads");
     return GT_PASS;
 }
 

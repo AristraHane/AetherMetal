@@ -85,8 +85,11 @@ struct Patch {
     }
 
     void dispatch(nir_def *kind) const {
-        nir_def *grid = load(slot, offsetof(Slot, numbers), 3), *required = load(offsetof(P, threads), 3);
-        nir_def *threads = nir_bcsel(b, nir_ieq_imm(b, nir_channel(b, required, 0), 0), load(slot, offsetof(Slot, numbers) + 12, 3), required);
+        // Select the address before loading. An indirect dispatch supplies exactly six words, without an ICB header.
+        nir_def *external = address(offsetof(P, dispatchParameters));
+        nir_def *numbers = nir_bcsel(b, nir_ine_imm(b, external, 0), external, nir_iadd_imm(b, slot, offsetof(Slot, numbers)));
+        nir_def *grid = load(numbers, 0, 3), *required = load(offsetof(P, threads), 3);
+        nir_def *threads = nir_bcsel(b, nir_ieq_imm(b, nir_channel(b, required, 0), 0), load(numbers, 12, 3), required);
         nir_def *whole = nir_ieq_imm(b, kind, Slot::DispatchThreadgroups);
         auto channel = [&](nir_def *x, unsigned i) { return nir_channel(b, x, i); };
         nir_def *count = nir_imul(b, nir_imul(b, channel(threads, 0), channel(threads, 1)), channel(threads, 2));

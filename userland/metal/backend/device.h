@@ -3,6 +3,7 @@
 #pragma once
 #include <atomic>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -63,6 +64,9 @@ struct Heap {
     std::vector<uint32_t> free[2 + maxLevels];         // by how many slots there are in a row
     std::vector<uint8_t> counts;                       // which is kept at the first of them
     std::deque<std::pair<uint64_t, uint32_t>> freed;   // job, slot
+    struct ViewRange { uint64_t job; uint32_t slot, count; };
+    std::deque<ViewRange> freedPools;
+    std::map<uint32_t, uint32_t> freePools;           // aligned ranges of descriptors by starting slot
     struct Sampler { uint32_t slot, uses; };
     std::unordered_map<shader::SamplerState, Sampler, SamplerHash> samplers;
     std::unordered_map<uint32_t, shader::SamplerState> samplerAt;
@@ -78,7 +82,7 @@ struct State : Device {
     std::mutex submitting;
     Jobs jobs;
     std::mutex conversionsMutex;
-    VkPipeline conversions[7] = {};                    // by Conversion
+    VkPipeline conversions[size_t(Conversion::Count)] = {};                    // by Conversion
     std::mutex meshStepsMutex;
     VkPipeline meshSteps[2] = {};                      // by MeshStep
     std::mutex commandStepMutex;

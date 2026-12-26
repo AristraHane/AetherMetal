@@ -69,6 +69,8 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
 
     AdrenoRenderPipeline *__unsafe_unretained _pipeline;
     bool _pipelineChanged;
+    bool _mappingEnabled;
+    RenderPass::ColorMap _requestedMap;
     AdrenoRenderPipeline *__unsafe_unretained _fitted; // _pipeline, or it with room for the threadgroups of a mesh draw
     VkPipeline _bound;
     VkPrimitiveTopology _topology;
@@ -78,6 +80,7 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
     FixedState _fixed;
     bool _meshesWait;                                  // the next mesh draw's functions, for those of the draws before it
     uint32_t _viewports, _scissorsSet;
+    VkViewport _fullViewports[16];                     // for the linear parts of a rasterization rate map
     VkRect2D _scissors[16], _scissor;                  // and all of them together
     shader::TessellationFactors _factors;
     AdrenoMemory *__unsafe_unretained _factorMemory;
@@ -98,6 +101,8 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
     if (!(self = [self initWithCommandBuffer:commandBuffer pass:pass.get() part:part.get() upkeep:&commandBuffer->_upkeep])) return nil;
     _ownPass = std::move(pass);
     _ownPart = std::move(part);
+    _mappingEnabled = descriptor.supportColorAttachmentMapping;
+    _requestedMap = RenderPass::identity;
     return self;
 }
 
@@ -124,7 +129,8 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
 }
 
 - (void)setInitialState {
-    const double width = _pass->width(), height = _pass->height();
+    MTLSize size = _pass->rates ? _pass->rates.screenSize : MTLSizeMake(_pass->width(), _pass->height(), 0);
+    const double width = size.width, height = size.height;
     _topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     _factors.scale = 1;
     [self setViewport:{0, 0, width, height, 0, 1}];
@@ -186,7 +192,10 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
 }
 - (NSUInteger)getType { return 0; }                    // render, as the base class numbers its encoders
 
-- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index { _pass->setStoreAction(action, unsigned(index)); }
+- (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+    if (index >= 8) return [self refuse:_cmd];
+    _pass->setStoreAction(action, _mappingEnabled ? _pass->logicalColor(unsigned(index)) : unsigned(index));
+}
 - (void)setDepthStoreAction:(MTLStoreAction)action { _pass->setDepthStoreAction(action); }
 - (void)setStencilStoreAction:(MTLStoreAction)action { _pass->setStencilStoreAction(action); }
 // The options allow a GPU to keep less of attachments with custom sample positions, which this one never does.
@@ -200,7 +209,8 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
                          level:(NSUInteger)level
                        yInvert:(BOOL)turned
                        atIndex:(NSUInteger)index {
-    _pass->setColorResolve((AdrenoTexture *)texture, slice, plane, level, turned, unsigned(index));
+    if (index >= 8) return [self refuse:_cmd];
+    _pass->setColorResolve((AdrenoTexture *)texture, slice, plane, level, turned, _mappingEnabled ? _pass->logicalColor(unsigned(index)) : unsigned(index));
 }
 - (void)setDepthResolveTexture:(id<MTLTexture>)texture
                          slice:(NSUInteger)slice
@@ -235,6 +245,49 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
 - (BOOL)isMemorylessRender { return NO; }
 
 // ---- fixed function state
+
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)mapping {
+    if (!mapping) {
+        _requestedMap = RenderPass::identity;
+        return;
+    }
+    if (!_mappingEnabled) return [self refuse:_cmd];
+    for (unsigned i = 0; i < 8; i++) {
+        const NSUInteger physical = [mapping getPhysicalIndexForLogicalIndex:i];
+        if (physical >= 8) return [self refuse:_cmd];
+        _requestedMap[i] = uint8_t(physical);
+    }
+}
+
+// Unused outputs may still have their initial mapping. Assign them the remaining slots so no attachment
+// gets dropped. End the previous part before changing the formats inherited by its secondary command buffer.
+- (bool)mapOutputsFor:(AdrenoRenderPipeline *)pipeline __attribute__((objc_direct)) {
+    RenderPass::ColorMap next = RenderPass::identity;
+    if (pipeline && pipeline->_inheritsColorMap) {
+        next = _requestedMap;
+        uint32_t available = 0xff;
+        for (unsigned i = 0; i < 8; i++) {
+            if (!(pipeline->_usedColors >> i & 1)) continue;
+            if (!(available >> next[i] & 1)) {
+                [_owner fail:@"two active shader outputs mapped to one color attachment"];
+                return false;
+            }
+            available &= ~(1u << next[i]);
+        }
+        for (unsigned i = 0; i < 8; i++) {
+            if (pipeline->_usedColors >> i & 1) continue;
+            if (!(available >> next[i] & 1)) next[i] = uint8_t(std::countr_zero(available));
+            available &= ~(1u << next[i]);
+        }
+    }
+    if (next == _pass->colorMap()) return true;
+    if (_counting) {
+        [_owner fail:@"a color attachment mapping change inside a visibility query"];
+        return false;
+    }
+    [self splitPass:^{ self->_pass->remapColors(next); }];
+    return !_owner->_failure;
+}
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
     if (object_getClass((id)pipeline) == AdrenoTilePipeline.class) {        // set beside the one that draws
@@ -275,6 +328,7 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
     if (symmetric)
         for (NSUInteger i = 0; i < count; i++) flipped[i].minDepth = 2 * flipped[i].minDepth - flipped[i].maxDepth;
     vkCmdSetDepthClipNegativeOneToOneEXT(_commands, symmetric);
+    if (_pass->rates) std::copy_n(flipped, count, _fullViewports);
     vkCmdSetViewportWithCount(_commands, uint32_t(count), flipped);
     if (count != _viewports) {
         _viewports = uint32_t(count);
@@ -579,6 +633,7 @@ STAGE(Fragment, _fragment)
 
 // Binds PIPELINE and the arguments of its fragment function.
 - (bool)bind:(AdrenoRenderPipeline *)pipeline __attribute__((objc_direct)) {
+    if (_mappingEnabled && ![self mapOutputsFor:_pipeline]) return false;
     if (!_pipelineChanged && pipeline == _fitted && !_fragment.changed()) return true;
     // The fragment function is compiled for the textures that hold codes.
     AdrenoRenderPipeline *fitting = [pipeline pipelineForCodedTextures:_fragment.coded(pipeline->_fragment.arguments) in:_owner];
@@ -644,12 +699,71 @@ STAGE(Fragment, _fragment)
     return true;
 }
 
+// A separable piecewise-linear map can use ordinary hardware rasterization.
+// Restrict each transformed viewport to a disjoint rectangle. Adjacent pieces
+// with the same slope need just one draw.
+struct Band {
+    float scale, translate;
+    int32_t begin, end;
+};
+
+static unsigned bands(const RatePoint *points, unsigned axis, Band *out) {
+    unsigned n = 0;
+    float screen = 0, pixel = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        float s = points[i].screen[axis], p = points[i].physical[axis];
+        float rate = (p - pixel) / (s - screen);
+        if (n && out[n - 1].scale == rate) out[n - 1].end = int32_t(p);
+        else out[n++] = {rate, pixel - rate * screen, int32_t(pixel), int32_t(p)};
+        screen = s;
+        pixel = p;
+    }
+    return n;
+}
+
+- (void)eachRegion:(void(NS_NOESCAPE ^)(void))draw __attribute__((objc_direct)) {
+    if (!_pass->rates) return draw();
+    const RatePoint *points = _pass->rates->_points;
+    Band horizontal[3], vertical[3];
+    unsigned nx = bands(points, 0, horizontal), ny = bands(points, 1, vertical);
+    VkViewport views[16];
+    VkRect2D clips[16];
+    for (unsigned j = 0; j < ny; j++) for (unsigned i = 0; i < nx; i++) {
+        Band x = horizontal[i], y = vertical[j];
+        if (_pass->isTurned()) {
+            int32_t h = int32_t(_pass->height());
+            y = {y.scale, h * (1 - y.scale) - y.translate, h - y.end, h - y.begin};
+        }
+        bool used = false;
+        for (unsigned v = 0; v < _viewports; v++) {
+            auto &view = views[v];
+            view = _fullViewports[v];
+            view.x = view.x * x.scale + x.translate;
+            view.y = view.y * y.scale + y.translate;
+            view.width *= x.scale;
+            view.height *= y.scale;
+            const VkRect2D &r = _scissors[v];
+            int32_t left = std::max(x.begin, r.offset.x), top = std::max(y.begin, r.offset.y);
+            int32_t w = std::min(x.end, r.offset.x + int32_t(r.extent.width)) - left;
+            int32_t h = std::min(y.end, r.offset.y + int32_t(r.extent.height)) - top;
+            clips[v] = w > 0 && h > 0 ? VkRect2D{{left, top}, {uint32_t(w), uint32_t(h)}} : VkRect2D{};
+            used |= w > 0 && h > 0;
+        }
+        if (!used) continue;
+        vkCmdSetViewportWithCount(_commands, _viewports, views);
+        vkCmdSetScissorWithCount(_commands, _viewports, clips);
+        draw();
+    }
+    vkCmdSetViewportWithCount(_commands, _viewports, _fullViewports);
+    vkCmdSetScissorWithCount(_commands, _viewports, _scissors);
+}
+
 // Records DRAW for each view that the vertices go to.
 - (void)eachView:(void(NS_NOESCAPE ^)(void))draw __attribute__((objc_direct)) {
-    if (_pipeline->_views == 1) return draw();
+    if (_pipeline->_views == 1) return [self eachRegion:draw];
     for (uint32_t i = 0; i < _views[0].count && i < _pipeline->_views; i++) {
         vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::viewOffset, sizeof _views[i], &_views[i]);
-        draw();
+        [self eachRegion:draw];
     }
 }
 
@@ -889,8 +1003,10 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
                        sizeof place.address, &place.address);
     static constexpr MTLPrimitiveType lists[] = {MTLPrimitiveTypePoint, MTLPrimitiveTypeLine, MTLPrimitiveTypeTriangle};
     [self willDraw:topologies[lists[shape.corners - 1]]];
-    if (indirect || launches) vkCmdDrawIndirect(_commands, place.buffer, place.offset + offsetof(shader::MeshDraw, draw), 1, 0);
-    else vkCmdDraw(_commands, shape.vertices, uint32_t(count), 0, 0);
+    [self eachRegion:^{
+        if (indirect || launches) vkCmdDrawIndirect(_commands, place.buffer, place.offset + offsetof(shader::MeshDraw, draw), 1, 0);
+        else vkCmdDraw(_commands, shape.vertices, uint32_t(count), 0, 0);
+    }];
 }
 
 - (void)drawMeshThreadgroups:(MTLSize)threadgroups threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh {
@@ -989,12 +1105,12 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
             forEachBit(variants, [&](unsigned variant) {
                 [self willDraw:topologies[variant % primitives]];
                 const uint32_t kind = CommandSlot::Draw + variant / primitives;
-                if (kind == CommandSlot::Draw) vkCmdDrawIndirect(_commands, out.buffer, at, 1, shader::drawVariantBytes);
+                if (kind == CommandSlot::Draw) [self eachRegion:^{ vkCmdDrawIndirect(_commands, out.buffer, at, 1, shader::drawVariantBytes); }];
                 else {
                     if (kind != boundIndices)
                         adreno::bindIndexWindow(_commands, window, kind == CommandSlot::DrawIndexed16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
                     boundIndices = kind;
-                    vkCmdDrawIndexedIndirect(_commands, out.buffer, at, 1, shader::drawVariantBytes);
+                    [self eachRegion:^{ vkCmdDrawIndexedIndirect(_commands, out.buffer, at, 1, shader::drawVariantBytes); }];
                 }
                 at += shader::drawVariantBytes;
             });
@@ -1087,6 +1203,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     if (!_tilePipeline) return [_owner fail:@"a tile dispatch without a tile pipeline"];
     if (!_ownPass) return [_owner fail:@"a tile dispatch in a parallel encoder"];
     if (_counting) return [_owner fail:@"a tile dispatch while samples are counted"];
+    if (_mappingEnabled && ![self mapOutputsFor:nil]) return;
     AdrenoTilePipeline *fitting = [_tilePipeline pipelineForCodedTextures:_tile.coded(_tilePipeline->_tile.arguments) in:_owner];
     fitting = [fitting pipelineForThreadgroup:threads in:_owner];
     if (!fitting) return;
@@ -1229,6 +1346,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     [self endQuery];
     if (mode == MTLVisibilityResultModeDisabled) return;
     if (!_pass->hasVisibilityBuffer()) return [_owner fail:@"setVisibilityResultMode: without a visibility result buffer"];
+    if (_mappingEnabled && _pipeline && ![self mapOutputsFor:_pipeline]) return;
     if (!_queries || _queriesUsed == queriesPerPool) {
         const VkQueryPoolCreateInfo info = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,

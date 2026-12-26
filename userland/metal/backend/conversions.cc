@@ -24,6 +24,7 @@ VkPipeline makeOwnPipeline(Device *d, std::span<const uint8_t> code) {
 }
 
 bool canConvert(Device *d) {
+    static_assert(std::size(adreno_conversions) == size_t(Conversion::Count));
     State &s = state(d);
     std::lock_guard lock(s.conversionsMutex);
     for (size_t i = 0; i < std::size(s.conversions); i++)

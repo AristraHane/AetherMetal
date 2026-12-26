@@ -311,15 +311,21 @@ uint32_t encodedDraws() { return drawsEncoded; }
         key.codedTextures = fragment->_compiled.key.codedTextures;
         problem = stageProblem(fragment->_output, key);
     }
-    for (unsigned i = 0; i < 8 && !problem; i++)
-        if (!colorCode(descriptor.colorAttachments[i])) problem = @"BGR10_XR cannot be blended with these factors";
+    if (!problem && descriptor.rasterSampleCount && ![device supportsTextureSampleCount:descriptor.rasterSampleCount])
+        problem = @"unsupported raster sample count";
+    for (unsigned i = 0; i < 8 && !problem; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
+        if (descriptor.rasterSampleCount == 8 && color.pixelFormat != MTLPixelFormatInvalid && format::info(color.pixelFormat).blockBytes > 8)
+            problem = @"8x MSAA needs colour formats of at most 64 bits per pixel";
+        else if (!colorCode(color)) problem = @"BGR10_XR cannot be blended with these factors";
+    }
     forEachBit(vertex->_compiled.vertexAttributes, [&](unsigned location) {
         if (!problem && !attributeFormat(descriptor.vertexDescriptor, vertex->_compiled, location))
             problem = [NSString stringWithFormat:@"attribute %u cannot be fetched from vertex format %lu", location,
                                                  descriptor.vertexDescriptor.attributes[location].format];
     });
     _views = uint32_t(std::max<NSUInteger>(descriptor.maxVertexAmplificationCount, 1));
-    if (!problem && _views > shader::mostViews) problem = @"vertex amplification to more than two views";
+    if (!problem && descriptor.maxVertexAmplificationCount > shader::mostViews) problem = @"too many views for vertex amplification";
     if (!problem && (!_vertexStage.load(device->_gpu, vertex->_output) || (fragment && !_fragmentStage.load(device->_gpu, fragment->_output)) ||
                      ![self makePipelineWithVertex:vertex->_compiled fragment:fragment ? &fragment->_compiled : nullptr]))
         problem = noMemory;
@@ -692,6 +698,12 @@ REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *
     return handleOf(((AdrenoBinaryFunction *)function)->_function, _descriptor.linkedFunctions, _device);
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray<id<MTL4BinaryFunction>> *)functions error:(NSError **)error {
+    if (_descriptor4) {
+        MTL4PipelineStageDynamicLinkingDescriptor *link = [_linking4 copy] ?: [MTL4PipelineStageDynamicLinkingDescriptor new];
+        link.binaryLinkedFunctions = [(link.binaryLinkedFunctions ?: @[]) arrayByAddingObjectsFromArray:functions];
+        id<MTL4Compiler> compiler = [_device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:error];
+        return [compiler newComputePipelineStateWithDescriptor:_descriptor4 dynamicLinkingDescriptor:link compilerTaskOptions:nil error:error];
+    }
     NSArray *sources = binarySources(functions, error);
     return sources ? [self newComputePipelineStateWithAdditionalBinaryFunctions:sources error:error] : nil;
 }
@@ -785,7 +797,7 @@ REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *
                                                        error:error];
 }
 - (MTLRenderPipelineReflection *)reflection { return _reflection4 ?: [super reflection]; }
-- (MTL4PipelineDescriptor *)newRenderPipelineDescriptorForSpecialization { return [MTL4TileRenderPipelineDescriptor new]; }
+- (MTL4PipelineDescriptor *)newRenderPipelineDescriptorForSpecialization { return [_descriptor4 copy] ?: [MTL4TileRenderPipelineDescriptor new]; }
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
     return stage == MTLRenderStageTile ? handleNamed(name, _descriptor.linkedFunctions, _device) : nil;
 }
@@ -795,6 +807,15 @@ REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)more
                                                                   error:(NSError **)error {
+    if (_descriptor4) {
+        MTL4RenderPipelineDynamicLinkingDescriptor *links = [MTL4RenderPipelineDynamicLinkingDescriptor new];
+        links.tileLinkingDescriptor.preloadedLibraries = _linking4.preloadedLibraries ?: @[];
+        if (_linking4) links.tileLinkingDescriptor.maxCallStackDepth = _linking4.maxCallStackDepth;
+        links.tileLinkingDescriptor.binaryLinkedFunctions = [(_linking4.binaryLinkedFunctions ?: @[])
+            arrayByAddingObjectsFromArray:more.tileAdditionalBinaryFunctions ?: @[]];
+        id<MTL4Compiler> compiler = [_device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:error];
+        return [compiler newRenderPipelineStateWithDescriptor:_descriptor4 dynamicLinkingDescriptor:links compilerTaskOptions:nil error:error];
+    }
     NSArray *sources = binarySources(more.tileAdditionalBinaryFunctions, error);
     return sources ? [self newTileRenderPipelineStateWithAdditionalBinaryFunctions:sources error:error] : nil;
 }

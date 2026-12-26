@@ -11,7 +11,6 @@ REFUSED(drawIndexedPatches:(NSUInteger)controlPoints patchIndexBuffer:(id<MTLBuf
 
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
 REFUSED(setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages)
-REFUSED(setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)map)
 
 // Tables of functions and ray tracing in those.
 #define STAGE(NAME)                                                                                                                   \

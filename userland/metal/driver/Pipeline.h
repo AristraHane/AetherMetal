@@ -55,6 +55,7 @@ struct MeshStage {
     MTLRenderPipelineReflection *_Nullable _reflection4;
     MTL4PipelineDescriptor *_Nullable _descriptor4;     // before specialization
     MTL4RenderPipelineDynamicLinkingDescriptor *_Nullable _linking4;
+    bool _inheritsColorMap;
     VertexBuffers _vertexBuffers;
     shader::Tessellation _tessellation;
     MTLTessellationFactorStepFunction _factorStep;
@@ -88,6 +89,8 @@ struct MeshStage {
     VkPipeline _pipeline;
     StageInterface _kernel;
     MTLComputePipelineReflection *_Nullable _reflection4;
+    MTL4ComputePipelineDescriptor *_Nullable _descriptor4;
+    MTL4PipelineStageDynamicLinkingDescriptor *_Nullable _linking4;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
 }
@@ -106,6 +109,8 @@ struct MeshStage {
     VkPipeline _pipeline;
     StageInterface _tile;
     MTLRenderPipelineReflection *_Nullable _reflection4;
+    MTL4TileRenderPipelineDescriptor *_Nullable _descriptor4;
+    MTL4PipelineStageDynamicLinkingDescriptor *_Nullable _linking4;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
     uint8_t _usedColors, _writtenColors;               // the colour attachments it reads or writes

@@ -28,6 +28,7 @@ uint32_t vertexBytes(VkFormat format) {
 // Check the supplied extent here, while we still have it. Size queries can omit all the buffers.
 struct Ranges {
     AdrenoBuffer *all;
+    MTLAccelerationStructureRefitOptions updates;
     bool shortInput = false;
 
     AdrenoBuffer *buffer(MTL4BufferRange range, NSUInteger count, NSUInteger bytes, NSUInteger stride = 0) {
@@ -50,13 +51,13 @@ MTLAccelerationStructureGeometryDescriptor *geometryOf(MTL4AccelerationStructure
         out.vertexFormat = in.vertexFormat;
         out.vertexStride = in.vertexStride;
         out.indexType = in.indexType;
-        const NSUInteger vertices = 3 * std::min(count, mostPrimitives);
+        const NSUInteger vertices = ranges.updates & MTLAccelerationStructureRefitOptionVertexData ? 3 * std::min(count, mostPrimitives) : 0;
         const auto format = format::vertex(MTLVertexFormat(in.vertexFormat ?: MTLAttributeFormatFloat3), true);
         out.indexBuffer = ranges.buffer(in.indexBuffer, vertices, in.indexType == MTLIndexTypeUInt16 ? 2 : 4);
         out.indexBufferOffset = in.indexBuffer.bufferAddress;
         out.vertexBuffer = ranges.buffer(in.vertexBuffer, out.indexBuffer && vertices ? 1 : vertices, vertexBytes(format), in.vertexStride);
         out.vertexBufferOffset = in.vertexBuffer.bufferAddress;
-        out.transformationMatrixBuffer = ranges.buffer(in.transformationMatrixBuffer, 1, sizeof(MTLPackedFloat4x3));
+        out.transformationMatrixBuffer = ranges.buffer(in.transformationMatrixBuffer, vertices ? 1 : 0, sizeof(MTLPackedFloat4x3));
         out.transformationMatrixBufferOffset = in.transformationMatrixBuffer.bufferAddress;
         out.transformationMatrixLayout = in.transformationMatrixLayout;
         geometry = out;
@@ -65,7 +66,7 @@ MTLAccelerationStructureGeometryDescriptor *geometryOf(MTL4AccelerationStructure
         auto *out = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
         count = out.boundingBoxCount = in.boundingBoxCount;
         out.boundingBoxStride = in.boundingBoxStride;
-        out.boundingBoxBuffer = ranges.buffer(in.boundingBoxBuffer, count, sizeof(MTLAxisAlignedBoundingBox), in.boundingBoxStride);
+        out.boundingBoxBuffer = ranges.buffer(in.boundingBoxBuffer, ranges.updates & MTLAccelerationStructureRefitOptionVertexData ? count : 0, sizeof(MTLAxisAlignedBoundingBox), in.boundingBoxStride);
         out.boundingBoxBufferOffset = in.boundingBoxBuffer.bufferAddress;
         geometry = out;
     } else return nil;
@@ -74,7 +75,8 @@ MTLAccelerationStructureGeometryDescriptor *geometryOf(MTL4AccelerationStructure
     geometry.allowDuplicateIntersectionFunctionInvocation = source.allowDuplicateIntersectionFunctionInvocation;
     geometry.primitiveDataStride = source.primitiveDataStride;
     geometry.primitiveDataElementSize = source.primitiveDataElementSize;
-    geometry.primitiveDataBuffer = ranges.buffer(source.primitiveDataBuffer, count, source.primitiveDataElementSize, source.primitiveDataStride);
+    if (ranges.updates & MTLAccelerationStructureRefitOptionPerPrimitiveData)
+        geometry.primitiveDataBuffer = ranges.buffer(source.primitiveDataBuffer, count, source.primitiveDataElementSize, source.primitiveDataStride);
     geometry.primitiveDataBufferOffset = source.primitiveDataBuffer.bufferAddress;
     return geometry;
 }
@@ -229,10 +231,10 @@ uint64_t Blueprint::address(id<MTLBuffer> buffer, NSUInteger offset) {
     return input->_address + offset;
 }
 
-Blueprint::Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevice *device) {
+Blueprint::Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevice *device, MTLAccelerationStructureRefitOptions updates) {
     if ([descriptor isKindOfClass:MTL4AccelerationStructureDescriptor.class]) {
         [device prepareMetal4];
-        Ranges ranges{device->_everywhere};
+        Ranges ranges{device->_everywhere, updates};
         if (!ranges.all) {
             problem = @"no memory for Metal 4 acceleration structure inputs";
             return;
@@ -254,7 +256,7 @@ Blueprint::Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevic
     if (usage & MTLAccelerationStructureUsageMinimizeMemory) flags |= VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR;
 
     if ([descriptor isKindOfClass:MTLPrimitiveAccelerationStructureDescriptor.class]) {
-        read((MTLPrimitiveAccelerationStructureDescriptor *)descriptor);
+        read((MTLPrimitiveAccelerationStructureDescriptor *)descriptor, updates);
     } else if ([descriptor isKindOfClass:MTLInstanceAccelerationStructureDescriptor.class]) {
         auto *instances = (MTLInstanceAccelerationStructureDescriptor *)descriptor;
         readInstances(instances.instanceDescriptorType, instances.instanceDescriptorBuffer, instances.instanceDescriptorBufferOffset,
@@ -273,29 +275,46 @@ Blueprint::Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevic
     }
 }
 
-void Blueprint::read(MTLPrimitiveAccelerationStructureDescriptor *descriptor) {
+void Blueprint::read(MTLPrimitiveAccelerationStructureDescriptor *descriptor, MTLAccelerationStructureRefitOptions updates) {
     if (descriptor.motionKeyframeCount > 1) problem = @"primitives that move";
     for (MTLAccelerationStructureGeometryDescriptor *one in descriptor.geometryDescriptors) {
         VkAccelerationStructureGeometryKHR geometry = {.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         if (one.opaque) geometry.flags |= VK_GEOMETRY_OPAQUE_BIT_KHR;
         if (!one.allowDuplicateIntersectionFunctionInvocation) geometry.flags |= VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
         columnMatrices.push_back(0);
-        if ([one isKindOfClass:MTLAccelerationStructureTriangleGeometryDescriptor.class])
-            read((MTLAccelerationStructureTriangleGeometryDescriptor *)one, geometry);
-        else if ([one isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class])
-            read((MTLAccelerationStructureBoundingBoxGeometryDescriptor *)one, geometry);
-        else
+        if ([one isKindOfClass:MTLAccelerationStructureTriangleGeometryDescriptor.class]) {
+            auto *triangles = (MTLAccelerationStructureTriangleGeometryDescriptor *)one;
+            if (updates & MTLAccelerationStructureRefitOptionVertexData) read(triangles, geometry);
+            else {
+                geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                counts.push_back(uint32_t(std::min<NSUInteger>(triangles.triangleCount, UINT32_MAX)));
+            }
+        } else if ([one isKindOfClass:MTLAccelerationStructureBoundingBoxGeometryDescriptor.class]) {
+            auto *boxes = (MTLAccelerationStructureBoundingBoxGeometryDescriptor *)one;
+            if (updates & MTLAccelerationStructureRefitOptionVertexData) read(boxes, geometry);
+            else {
+                geometry.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+                counts.push_back(uint32_t(std::min<NSUInteger>(boxes.boundingBoxCount, UINT32_MAX)));
+            }
+        } else
             problem = [NSString stringWithFormat:@"an acceleration structure of a %@", one.class];
         if (problem) return;
         geometries.push_back(geometry);
 
         const NSUInteger element = one.primitiveDataElementSize, stride = one.primitiveDataStride ?: element, count = counts.back();
         PrimitiveData primitives = {};
-        if (one.primitiveDataBuffer && element && count) {
-            address(one.primitiveDataBuffer, 0);
-            primitives = {(AdrenoBuffer *)one.primitiveDataBuffer, one.primitiveDataBufferOffset, stride * (count - 1) + element};
-            if (!missing && primitives.offset + primitives.bytes > primitives.buffer->_length)
-                missing = @"an acceleration structure with less data than primitives";
+        if ((updates & MTLAccelerationStructureRefitOptionPerPrimitiveData) && element && count) {
+            if (stride < element || stride > UINT32_MAX || (stride | element) % 4) {
+                problem = @"invalid per-primitive data stride or size";
+                return;
+            }
+            auto *buffer = (AdrenoBuffer *)one.primitiveDataBuffer;
+            const NSUInteger offset = one.primitiveDataBufferOffset;
+            address(buffer, 0);
+            if (!buffer || missing || offset > buffer->_length || element > buffer->_length - offset ||
+                count - 1 > (buffer->_length - offset - element) / stride)
+                missing = missing ?: @"an acceleration structure with less data than primitives";
+            else primitives = {buffer, offset, stride * (count - 1) + element};
         }
         data.push_back(primitives);
         sides.push_back({.tableOffset = uint32_t(one.intersectionFunctionTableOffset), .primitiveStride = uint32_t(stride)});

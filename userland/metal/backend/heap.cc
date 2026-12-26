@@ -18,9 +18,12 @@ static void *descriptor(Heap &heap, uint32_t slot) {
     return static_cast<char *>(heap.memory.contents) + size_t(slot) * shader::heapSlotBytes;
 }
 
-static bool grow(Device *d) {
+static bool grow(Device *d, uint32_t minimum = 0) {
     Heap &heap = state(d).heap;
-    const uint32_t capacity = heap.capacity ? 2 * heap.capacity : firstCapacity;
+    // makeHeap precedes the device's limits.
+    const uint32_t limit = heap.capacity ? uint32_t(d->limits.maxBufferBytes / shader::heapSlotBytes) : firstCapacity;
+    const uint32_t capacity = std::min(limit, std::max(minimum, heap.capacity ? 2 * heap.capacity : firstCapacity));
+    if (capacity <= heap.capacity || capacity < minimum) return false;
     Allocation bigger;
     if (!allocate(d, VkDeviceSize(capacity) * shader::heapSlotBytes, shader::heapSlotBytes, Storage::Shared, &bigger))
         return false;
@@ -57,7 +60,7 @@ static uint32_t reserve(Device *d, uint32_t count) {
         free.pop_back();
         return slot;
     }
-    if (heap.touched + count > heap.capacity && !grow(d))
+    if (heap.touched + count > heap.capacity && !grow(d, heap.touched + count))
         return 0;
     const uint32_t slot = heap.touched;
     heap.touched += count;
@@ -67,8 +70,68 @@ static uint32_t reserve(Device *d, uint32_t count) {
 }
 
 uint32_t reserveTexture(Device *d, uint32_t writableLevels) {
+    if (writableLevels > maxLevels) return 0;
     std::lock_guard lock(state(d).heap.mutex);
     return reserve(d, 1 + std::max(writableLevels, 1u));
+}
+
+// A pool is one range. Wait until the last job is done with it, as for individual descriptors.
+uint32_t reserveTexturePool(Device *d, uint32_t entries) {
+    constexpr uint32_t stride = shader::poolTextureStride;
+    static_assert(1 + maxLevels == stride);
+    if (!entries || entries > d->limits.maxBufferBytes / (stride * shader::heapSlotBytes)) return 0;
+    const uint32_t count = entries * stride;
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    auto &ranges = heap.freePools;
+    while (!heap.freedPools.empty() && state(d).jobs.done(heap.freedPools.front().job)) {
+        auto [job, slot, length] = heap.freedPools.front();
+        heap.freedPools.pop_front();
+        auto next = ranges.lower_bound(slot);
+        if (next != ranges.begin()) {
+            auto previous = std::prev(next);
+            if (previous->first + previous->second == slot) {
+                slot = previous->first;
+                length += previous->second;
+                ranges.erase(previous);
+            }
+        }
+        if (next != ranges.end() && slot + length == next->first) {
+            length += next->second;
+            ranges.erase(next);
+        }
+        ranges.emplace(slot, length);
+    }
+    for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+        const auto [slot, length] = *it;
+        if (length < count) continue;
+        ranges.erase(it);
+        if (length > count) ranges.emplace(slot + count, length - count);
+        memset(descriptor(heap, slot), 0, size_t(count) * shader::heapSlotBytes);
+        return slot;
+    }
+    const uint32_t slot = (heap.touched + stride - 1) & ~(stride - 1);
+    if (slot + count > heap.capacity && !grow(d, slot + count)) return 0;
+    // The untouched tail is already zeroed by allocate.
+    heap.touched = slot + count;
+    heap.counts.resize(heap.touched);
+    return slot;
+}
+
+void releaseTexturePool(Device *d, uint32_t base, uint32_t entries) {
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    heap.freedPools.push_back({state(d).jobs.newest(), base, entries * shader::poolTextureStride});
+}
+
+void copyTextureSlot(Device *d, uint32_t destination, uint32_t source) {
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    const uint32_t count = source ? heap.counts[source] : 0;
+    assert(!(destination % shader::poolTextureStride) && destination + shader::poolTextureStride <= heap.touched && count <= 1 + maxLevels);
+    if (count) memcpy(descriptor(heap, destination), descriptor(heap, source), count * shader::heapSlotBytes);
+    if (count < 1 + maxLevels)
+        memset(descriptor(heap, destination + count), 0, (1 + maxLevels - count) * shader::heapSlotBytes);
 }
 
 static VkFilter filter(uint8_t filter) { return filter == shader::filterCubic ? VK_FILTER_CUBIC_EXT : VkFilter(filter); }

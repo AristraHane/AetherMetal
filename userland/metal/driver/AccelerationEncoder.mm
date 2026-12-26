@@ -160,7 +160,9 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     bool needed = false;
     VkDeviceSize bytes = blueprint.sides.size() * sizeof(shader::GeometrySide);
     for (size_t i = 0; i < blueprint.sides.size(); i++) {
-        bytes += alignUp(blueprint.data[i].bytes, 16);
+        const NSUInteger extra = alignUp(blueprint.data[i].bytes, 16);
+        if (extra > _device->_gpu->limits.maxBufferBytes || bytes > _device->_gpu->limits.maxBufferBytes - extra) return false;
+        bytes += extra;
         needed |= blueprint.sides[i].tableOffset || blueprint.data[i].bytes;
     }
     if (!needed) return true;
@@ -228,6 +230,41 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     return (start - address) + bytes <= std::min(length, scratch->_length - offset) ? start : 0;
 }
 
+// Primitive payloads live outside the BVH. A clone can still share the old table, so always allocate a fresh one.
+// Publish its address after the GPU has finished copying the structure, even when the new table is empty.
+- (void)refitData:(MTLAccelerationStructureDescriptor *)descriptor from:(AdrenoAccelerationStructure *)source
+               to:(AdrenoAccelerationStructure *)target __attribute__((objc_direct)) {
+    if (!target) return;
+    Blueprint blueprint(descriptor, _device, MTLAccelerationStructureRefitOptionPerPrimitiveData);
+    if (blueprint.problem ?: blueprint.missing) return [_owner fail:blueprint.problem ?: blueprint.missing];
+    if (source->_isOfInstances || blueprint.isOfInstances() || source->_groups.size() != blueprint.geometries.size())
+        return [_owner fail:@"per-primitive refit requires matching primitive geometries"];
+    for (size_t i = 0; i < source->_groups.size(); i++) {
+        const auto &group = source->_groups[i];
+        if (group.type != blueprint.geometries[i].geometryType || group.count != blueprint.counts[i])
+            return [_owner fail:@"per-primitive refit changes the geometry type or primitive count"];
+        blueprint.sides[i].tableOffset = group.tableOffset;
+    }
+    AdrenoBuffer *side = nil;
+    if (![self makeSide:&side of:blueprint]) return [_owner failWithoutMemoryFor:@"refitted primitive data"];
+    if (target != source) {
+        [self copyAccelerationStructure:source toAccelerationStructure:target];
+        if (_owner->_failure) return;
+    }
+    [self beginScope];
+    for (AdrenoBuffer *buffer : blueprint.inputs) [self use:buffer reads:bit(UnitTransfer) writes:0];
+    [self use:target reads:0 writes:builder];
+    [self startScope];
+    if (side) {
+        _owner->_upkeep.retain(side);
+        [self fill:side of:blueprint];
+    }
+    const uint64_t address = side ? side->_address : 0;
+    _additions.push_back({.structure = target->_buffer, .side = _owner->_upkeep.copy(&address, sizeof address)});
+    _unfinished = true;
+    [self set:target side:side instanced:nil isOfInstances:false];
+}
+
 - (void)build:(MTLAccelerationStructureDescriptor *)descriptor
            in:(id<MTLAccelerationStructure>)target
       scratch:(id<MTLBuffer>)scratchBuffer
@@ -240,7 +277,9 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
         AdrenoAccelerationStructure *old = [self structure:source];
         if (!old) return;
         if (!(options & MTLAccelerationStructureRefitOptionVertexData)) {
-            if (options) return [_owner fail:@"a refit of an acceleration structure for the data of its primitives alone"];
+            if (options == MTLAccelerationStructureRefitOptionPerPrimitiveData)
+                return [self refitData:descriptor from:old to:target ? [self structure:target] : old];
+            if (options) return [self refuse:_cmd];
             if (target) [self copyAccelerationStructure:source toAccelerationStructure:target];
             return;
         }
@@ -248,7 +287,8 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     }
     AdrenoAccelerationStructure *structure = [self structure:target ?: source];
     if (!structure) return;
-    Blueprint blueprint(descriptor, _device);
+    Blueprint blueprint(descriptor, _device, source ? options : MTLAccelerationStructureRefitOptionVertexData |
+                                                              MTLAccelerationStructureRefitOptionPerPrimitiveData);
     if (blueprint.problem ?: blueprint.missing) return [_owner fail:blueprint.problem ?: blueprint.missing];
     for (id one in blueprint.instanced) {
         AdrenoAccelerationStructure *instanced = [self structure:one];
@@ -297,6 +337,9 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
         const uint64_t address = side->_address;
         _additions.push_back({.structure = structure->_buffer, .side = _owner->_upkeep.copy(&address, sizeof address)});
     }
+    structure->_groups.clear();
+    for (size_t i = 0; i < blueprint.sides.size(); i++)
+        structure->_groups.push_back({blueprint.geometries[i].geometryType, blueprint.counts[i], blueprint.sides[i].tableOffset});
     [self set:structure side:side instanced:blueprint.instanced isOfInstances:blueprint.isOfInstances()];
 }
 
@@ -351,6 +394,7 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     };
     vkCmdCopyAccelerationStructureKHR(_commands, &info);
     _unfinished = true;
+    destination->_groups = source->_groups;
     [self set:destination side:source->_side instanced:source->_instanced isOfInstances:source->_isOfInstances];
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)source toAccelerationStructure:(id<MTLAccelerationStructure>)destination {

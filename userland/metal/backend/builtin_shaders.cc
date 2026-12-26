@@ -341,13 +341,25 @@ nir_def *sampleOf(const Rows &rows, nir_def *slot, nir_def *sample, nir_alu_type
     return nir_channel(b, &fetch->def, 0);
 }
 
+// Each sixteen-byte pair holds the destination GPU address and a fresh occlusion query result.
+// The encoder starts another batch when two queries would update the same counter.
+void accumulateVisibility(const Rows &rows) {
+    nir_builder *b = rows.b;
+    nir_def *index = nir_channel(b, rows.at, 0);
+    nir_def *pair = nir_iadd(b, rows.record, nir_u2u64(b, nir_ishl_imm(b, index, 4)));
+    nir_def *dest = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, pair, .align_mul = 8));
+    nir_def *delta = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, nir_iadd_imm(b, pair, 8), .align_mul = 8));
+    nir_def *prior = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, dest, .align_mul = 8));
+    nir_store_global(b, nir_unpack_64_2x32(b, nir_iadd(b, prior, delta)), dest, .align_mul = 8);
+}
+
 void resolveSamples(const Rows &rows) {
     using adreno::SampleRows;
     nir_builder *b = rows.b;
     nir_def *slot = rows.word(offsetof(SampleRows, depth)), *last = nir_iadd_imm(b, rows.word(offsetof(SampleRows, samples)), -1);
     nir_def *greatest = nir_ine_imm(b, rows.word(offsetof(SampleRows, greatest)), 0);
     nir_def *chosen = nir_imm_int(b, 0), *depth = sampleOf(rows, slot, chosen, nir_type_float32);
-    for (unsigned i = 1; i < 4; i++) {
+    for (unsigned i = 1; i < 8; i++) {
         nir_def *sample = nir_umin(b, nir_imm_int(b, i), last), *other = sampleOf(rows, slot, sample, nir_type_float32);
         nir_def *better = nir_bcsel(b, greatest, nir_flt(b, depth, other), nir_flt(b, other, depth));
         chosen = nir_bcsel(b, better, sample, chosen);
@@ -607,7 +619,7 @@ int main() {
     printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_command_step = {adreno_command_step_0, %zu};\n",
            patching);
     void (*const conversions[])(const Rows &) = {decode, encode, convertInstances, keepUserIDs, convertMatrix, convertTimes,
-                                                         resolveSamples};        // by adreno::Conversion
+                                                         resolveSamples, accumulateVisibility};        // by adreno::Conversion
     size_t conversionSizes[std::size(conversions)];
     for (unsigned i = 0; i < std::size(conversions); i++)
         if (!(conversionSizes[i] = printCompute(compiler, "adreno_conversion", i, conversion(nirOptions, conversions[i]))))

@@ -35,6 +35,9 @@ Value imageblockData(const Call &);
 Value imageblockSize(const Call &);
 Value writeSlice(const Call &);
 
+// tensor.cpp: a tensor argument and its shape, strides and element pointers
+Value emitTensor(const Call &);
+
 // matrices.cpp: air.simdgroup_matrix_*
 Value emitMatrix(const Call &);
 

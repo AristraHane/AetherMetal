@@ -50,7 +50,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
         .maxFunctionConstantIndices = 65536, .maxComputeThreadgroupMemoryAlignmentBytes = 16, .maxInterpolatedComponents = 124,
         .maxTessellationFactor = 64,
         .maxIndirectBuffers = 500000, .maxIndirectTextures = 500000, .maxIndirectSamplers = 500000, .maxIndirectSamplersPerDevice = 2048,
-        .maxFenceInstances = 32768, .maxViewportCount = 16, .maxCustomSamplePositions = 4,
+        .maxFenceInstances = 32768, .maxViewportCount = 16, .maxCustomSamplePositions = 8,
         .maxVertexAmplificationFactor = shader::mostViews, .maxVertexAmplificationCount = shader::mostViews,
         .maxTextureBufferWidth = 1 << 27, .maxComputeAttributes = 31,
         .maxConstantBufferArguments = 31,
@@ -92,7 +92,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(shader::mostThreads, shader::mostThreads, shader::mostThreads); }
 - (NSUInteger)gpuCoreCount { return 3; }               // shader processors; MPS has no device without a count
 
-- (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4 || count == 8; }
 - (BOOL)supportsSampleCount:(NSUInteger)count { return [self supportsTextureSampleCount:count]; }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count >= 1 && count <= shader::mostViews; }
 - (BOOL)supportsVertexAmplification { return YES; }
@@ -113,7 +113,10 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (void)getDefaultSamplePositions:(MTLSamplePosition *)positions count:(NSUInteger)count {
     static constexpr MTLSamplePosition one[] = {{.5, .5}}, two[] = {{.75, .75}, {.25, .25}},
                                        four[] = {{.375, .125}, {.875, .375}, {.125, .625}, {.625, .875}};
-    const MTLSamplePosition *own = count == 1 ? one : count == 2 ? two : count == 4 ? four : nullptr;
+    // Default 8x pattern in sixteenths of a pixel, in sample index order.
+    static constexpr MTLSamplePosition eight[] = {{9/16.f, 5/16.f}, {7/16.f, 11/16.f}, {13/16.f, 9/16.f}, {5/16.f, 3/16.f},
+                                                  {3/16.f, 13/16.f}, {1/16.f, 7/16.f}, {11/16.f, 15/16.f}, {15/16.f, 1/16.f}};
+    const MTLSamplePosition *own = count == 1 ? one : count == 2 ? two : count == 4 ? four : count == 8 ? eight : nullptr;
     if (own) std::copy_n(own, count, positions);
 }
 

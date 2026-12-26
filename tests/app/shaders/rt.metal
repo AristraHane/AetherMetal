@@ -19,3 +19,17 @@ kernel void trace_box(primitive_acceleration_structure a [[buffer(0)]], device H
 struct V { float4 pos [[position]]; };
 vertex V vs_all(uint v [[vertex_id]]) { return { float4(float2(v & 1, v >> 1) * 4 - 1, 0, 1) }; }
 fragment float4 fs_trace(V in [[stage_in]], primitive_acceleration_structure a [[buffer(0)]]) { intersector<triangle_data> k; auto h = k.intersect(make(uint2(in.pos.xy)), a); return h.type == intersection_type::none ? float4(0, 0, 0, 1) : float4(1, (h.primitive_id & 255) / 255.f, 0, 1); }
+
+// A hit carries both its primitive ID and the payload fetched from the acceleration structure.
+kernel void trace_data(primitive_acceleration_structure a [[buffer(0)]], device uint2 *out [[buffer(1)]],
+                       uint2 p [[thread_position_in_grid]]) {
+    intersector<triangle_data> k;
+    k.assume_geometry_type(geometry_type::triangle);
+    auto hit = k.intersect(make(p), a);
+    uint2 pair = uint2(~0u, 0);
+    if (hit.type == intersection_type::triangle) {
+        pair.x = hit.primitive_id;
+        if (hit.primitive_data) pair.y = *reinterpret_cast<const device uint *>(hit.primitive_data);
+    }
+    out[p.y * 64 + p.x] = pair;
+}

@@ -20,7 +20,7 @@ namespace {
 const glsl_type *vector(glsl_base_type base, unsigned lanes) { return glsl_vector_type(base, lanes); }
 
 bool isResource(llvm::StringRef kind) {
-    return kind == "buffer" || kind == "indirect_buffer" || kind == "visible_function_table" || kind == "intersection_function_table" ||
+    return kind == "buffer" || kind == "tensor" || kind == "indirect_buffer" || kind == "visible_function_table" || kind == "intersection_function_table" ||
            kind == "primitive_acceleration_structure" || kind == "instance_acceleration_structure" || kind == "texture" || kind == "sampler";
 }
 

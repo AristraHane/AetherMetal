@@ -697,6 +697,11 @@ static GTStatus metal4(NSMutableString *v, int what) {
 #include "metal4_render.inc"
 #include "metal4compiler.inc"
 #include "metal4_sparse.inc"
+#include "metal4_views.inc"
+#include "metal4_archive.inc"
+#include "metal4_msltensor.inc"
+#include "metal4_ml.inc"
+#include "metal4_tensor.inc"
 T(m4_compute) { return metal4(v, 0); }
 T(m4_render) { return metal4(v, 1); }
 
@@ -711,6 +716,13 @@ T(m4_ray) {
     g.triangleCount = TRI;
     g.opaque = YES;
     MTL4PrimitiveAccelerationStructureDescriptor *primitives = [MTL4PrimitiveAccelerationStructureDescriptor new];
+    primitives.usage = MTLAccelerationStructureUsageRefit;
+    id<MTLBuffer> payload = gt_buf(NULL, 3 * TRI * 8);
+    for (int i = 0; i < TRI * 3; i++)
+        ((uint32_t *)payload.contents)[2 * i] = 7001 + i;
+    g.primitiveDataElementSize = 4;
+    g.primitiveDataStride = 8;
+    g.primitiveDataBuffer = MTL4BufferRangeMake(payload.gpuAddress, TRI * 8);
     primitives.geometryDescriptors = @[ g ];
     MTLAccelerationStructureSizes ps = [gDev accelerationStructureSizesWithDescriptor:primitives];
     NEED(ps.accelerationStructureSize, @"empty Metal 4 triangle structure");
@@ -751,7 +763,12 @@ T(m4_ray) {
     NSError *error = nil;
     id<MTLComputePipelineState> pipeline = [t.compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&error];
     NEED(pipeline, @"ray pipeline: %@", error);
-    begin4(&t, @[ vertices, rows, bottom, top, scratch, compact, output ]);
+    id<MTLAccelerationStructure> clone = [gDev newAccelerationStructureWithSize:ps.accelerationStructureSize];
+    id<MTLBuffer> values = gt_buf(NULL, 3 * R * R * 8);
+    pd.computeFunctionDescriptor = fn4(@"rt", @"trace_data");
+    id<MTLComputePipelineState> inspect = [t.compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&error];
+    NEED(inspect && clone, @"no payload inspection pipeline or clone %@", error);
+    begin4(&t, @[ vertices, rows, bottom, top, scratch, compact, output, payload, clone, values ]);
     id<MTL4ComputeCommandEncoder> e = [t.buffer computeCommandEncoder];
     [e buildAccelerationStructure:bottom descriptor:primitives scratchBuffer:work];
     [e barrierAfterEncoderStages:MTLStageAccelerationStructure
@@ -765,6 +782,27 @@ T(m4_ray) {
     [t.table setResource:top.gpuResourceID atBufferIndex:0];
     [t.table setAddress:output.gpuAddress atIndex:1];
     [e dispatchThreads:MTLSizeMake(R, R, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    // The validation layer still requires a valid vertex buffer for a payload-only refit.
+    [e setComputePipelineState:inspect];
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass != 2) {
+            [e barrierAfterEncoderStages:MTLStageDispatch | MTLStageAccelerationStructure
+                     beforeEncoderStages:MTLStageAccelerationStructure
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+            g.primitiveDataBuffer = MTL4BufferRangeMake(payload.gpuAddress + (pass + 1) * TRI * 8, TRI * 8);
+            [e refitAccelerationStructure:pass ? clone : bottom
+                               descriptor:primitives
+                              destination:pass ? nil : clone
+                            scratchBuffer:work
+                                  options:MTLAccelerationStructureRefitOptionPerPrimitiveData];
+            [e barrierAfterEncoderStages:MTLStageAccelerationStructure
+                     beforeEncoderStages:MTLStageDispatch
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+        }
+        [t.table setResource:(pass == 2 ? bottom : clone).gpuResourceID atBufferIndex:0];
+        [t.table setAddress:values.gpuAddress + pass * R * R * 8 atIndex:1];
+        [e dispatchThreads:MTLSizeMake(R, R, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    }
     [e endEncoding];
     [t.buffer endCommandBuffer];
     run4(t.queue, t.buffer);
@@ -772,6 +810,21 @@ T(m4_ray) {
     NEED(n[0] == UINT64_MAX && n[1] && n[1] <= ps.accelerationStructureSize, @"64-bit compacted size %llu", n[1]);
     int hits = judge([NSData dataWithBytes:output.contents length:output.length], N, transforms, @"Metal 4 instances");
     SAY(@"%d triangles, %d instances, %d hits, compacted %llu bytes", TRI, N, hits, n[1]);
+    const uint32_t *pairs = values.contents;
+    int checked = 0;
+    for (int i = 0; i < R * R; i++) {
+        uint32_t primitive = pairs[2 * i + 4 * R * R];
+        if (primitive != UINT32_MAX)
+            checked++;
+        for (int pass = 0; pass < 3; pass++) {
+            const uint32_t *pair = pairs + 2 * (pass * R * R + i);
+            uint32_t want = primitive == UINT32_MAX ? 0 : 7001 + primitive + ((pass + 1) % 3) * TRI;
+            NEED(pair[0] == primitive && pair[1] == want, @"refit pass %d ray %d, got %u/%u expected %u/%u", pass, i, pair[0], pair[1], primitive,
+                 want);
+        }
+    }
+    NEED(checked, @"no payload hits");
+    SAY(@", %d hits verified after clone and in-place payload refits", checked);
     return GT_PASS;
 }
 
@@ -895,6 +948,11 @@ const GTest gt_new[] = {{"tile.programmable_blending", framebuffer_fetch},
                         {"metal4.tile", m4_tile},
                         {"metal4.compiler", m4_compiler},
                         {"metal4.sparse", m4_sparse},
+                        {"metal4.views", m4_views},
+                        {"metal4.archive", m4_archive},
+                        {"metal4.msltensor", m4_msltensor},
+                        {"metal4.ml", m4_ml},
+                        {"metal4.tensor", m4_tensor},
 #if TARGET_OS_IOS
                         {"metal4.drawable", m4_drawable},
 #endif

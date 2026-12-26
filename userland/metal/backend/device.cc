@@ -16,7 +16,9 @@ static bool makeDevice(Device *d) {
         return false;
 
     // Without robustness: Metal has none, and it costs a bounds check for each access.
-    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptorBuffer = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+    VkPhysicalDeviceImageViewMinLodFeaturesEXT viewLOD = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT};
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptorBuffer = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+                                                                     .pNext = &viewLOD};
     VkPhysicalDeviceRayQueryFeaturesKHR rayQuery = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .pNext = &descriptorBuffer};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR structures = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
                                                                    .pNext = &rayQuery};
@@ -29,10 +31,17 @@ static bool makeDevice(Device *d) {
     features.features.robustBufferAccess = v13.robustImageAccess = v14.pipelineRobustness = false;
 
     const char *extensions[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
-                                VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME};
+                                VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME, VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME};
     // No Vulkan queue: each Queue has its own.
-    const VkDeviceCreateInfo deviceInfo = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features,
-                                           .enabledExtensionCount = ARRAY_SIZE(extensions), .ppEnabledExtensionNames = extensions};
+    VkDeviceCreateInfo deviceInfo = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features,
+                                     .enabledExtensionCount = ARRAY_SIZE(extensions), .ppEnabledExtensionNames = extensions};
+    if (viewLOD.minLod && vkCreateDevice(d->physical, &deviceInfo, nullptr, &d->handle) == VK_SUCCESS) {
+        d->textureViewMinLOD = true;
+        return true;
+    }
+    // Keep the original device path if the optional feature or its extension is unavailable.
+    descriptorBuffer.pNext = nullptr;
+    deviceInfo.enabledExtensionCount--;
     return vkCreateDevice(d->physical, &deviceInfo, nullptr, &d->handle) == VK_SUCCESS;
 }
 

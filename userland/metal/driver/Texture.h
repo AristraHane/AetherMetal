@@ -49,6 +49,7 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat, NSUInteger bytes);
     VkFormatFeatureFlags2 _features;
     VkImageAspectFlags _aspects;
     NSUInteger _firstLevel, _firstSlice;               // in the image
+    float _minLOD;                                     // sampled view's lower bound relative to its parent
     char *_Nullable _rows;                             // the texels, where the CPU has them in rows of _bytesPerRow
     NSUInteger _bytesPerRow;
     bool _hostTransfer;                                // the CPU can reach the texels of _image
@@ -93,6 +94,14 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat, NSUInteger bytes);
 - (void)refreshIn:(VkCommandBuffer)commands after:(Hazards &)hazards;
 - (void)writeBackIn:(VkCommandBuffer)commands after:(Hazards &)hazards;
 @end
+
+// A pool entry keeps a stable descriptor address when its underlying texture or buffer view changes.
+@interface AdrenoTextureViewSlot : NSObject
+@property (nonatomic, readonly) uint32_t slot;
+@property (atomic, readonly, nullable) AdrenoTexture *texture;
+@end
+
+AdrenoTextureViewSlot *_Nullable textureViewSlot(AdrenoDevice *device, uint32_t identifier);
 
 // The copies that an encoder uses, and whether it writes them.
 class Copies {

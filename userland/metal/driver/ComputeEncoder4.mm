@@ -148,6 +148,11 @@
     if (!threads.width || !threads.height || !threads.depth) return [self refuse:_cmd];
     [[self dispatches] dispatchThreadgroups:groups threadsPerThreadgroup:threads];
 }
+- (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)address {
+    if (!address || address % 4) return [self refuse:_cmd];
+    [_owner waitForIndirectArguments];
+    [[self dispatches] dispatchThreadsAtAddress:address];
+}
 - (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)address threadsPerThreadgroup:(MTLSize)threads {
     if (!address || !threads.width || !threads.height || !threads.depth) return [self refuse:_cmd];
     [_owner waitForIndirectArguments];
@@ -172,6 +177,17 @@
         _blit = (AdrenoBlitEncoder *)[_owner->_work blitCommandEncoder];
     }
     return _blit;
+}
+- (void)copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents *)from sourceDimensions:(MTLTensorExtents *)size
+              toTensor:(id<MTLTensor>)target destinationOrigin:(MTLTensorExtents *)to destinationDimensions:(MTLTensorExtents *)extent {
+    [[self blits] copyFromTensor:source sourceOrigin:from sourceDimensions:size
+                        toTensor:target destinationOrigin:to destinationDimensions:extent];
+}
+- (void)copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents *)from sourceDimensions:(MTLTensorExtents *)size
+           sourcePlane:(MTLTensorPlaneType)plane toTensor:(id<MTLTensor>)target destinationOrigin:(MTLTensorExtents *)to
+ destinationDimensions:(MTLTensorExtents *)extent destinationPlane:(MTLTensorPlaneType)targetPlane {
+    [[self blits] copyFromTensor:source sourceOrigin:from sourceDimensions:size sourcePlane:plane
+                        toTensor:target destinationOrigin:to destinationDimensions:extent destinationPlane:targetPlane];
 }
 - (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination {
     [[self blits] copyFromTexture:source toTexture:destination];
@@ -292,12 +308,6 @@ REFUSED(writeAccelerationStructureTraversalDepth:(id)structure toBuffer:(MTL4Buf
 REFUSED(writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure toBuffer:(MTL4BufferRange)buffer)
 - (BOOL)writeGenericBVHStructureOfAccelerationStructure:(id)structure into:(id)destination { return NO; }
 - (BOOL)writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure into:(id)destination { return NO; }
-REFUSED(dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)address)
-REFUSED(copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents *)from sourceDimensions:(MTLTensorExtents *)size
-              toTensor:(id<MTLTensor>)target destinationOrigin:(MTLTensorExtents *)to destinationDimensions:(MTLTensorExtents *)extent)
-REFUSED(copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents *)from sourceDimensions:(MTLTensorExtents *)size
-           sourcePlane:(MTLTensorPlaneType)plane toTensor:(id<MTLTensor>)target destinationOrigin:(MTLTensorExtents *)to
- destinationDimensions:(MTLTensorExtents *)extent destinationPlane:(MTLTensorPlaneType)targetPlane)
 REFUSED(serializePrimitiveAccelerationStructure:(id)structure toBuffer:(MTL4BufferRange)buffer)
 REFUSED(serializeInstanceAccelerationStructure:(id)structure referencedAccelerationStructures:(NSArray *)references toBuffer:(MTL4BufferRange)buffer)
 REFUSED(deserializePrimitiveAccelerationStructure:(id)structure fromBuffer:(MTL4BufferRange)buffer)

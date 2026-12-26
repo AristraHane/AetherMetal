@@ -5,6 +5,8 @@
 #include "../backend/sample_rows.h"
 
 #include <algorithm>
+#include <bit>
+#include <unordered_set>
 
 namespace {
 
@@ -96,6 +98,8 @@ bool RenderPass::make(MTLRenderPassDescriptor *descriptor, NSString **problem) {
 }
 
 NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
+    if ([descriptor.rasterizationRateMap isKindOfClass:AdrenoRateMap.class])
+        rates = (AdrenoRateMap *)descriptor.rasterizationRateMap;
     for (uint32_t i = 0; i < 8; i++) {
         MTLRenderPassColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
         if (!color.texture) continue;
@@ -139,7 +143,7 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
     });
     // The GPU hangs in the first draw with them.
     if (_depth.texture && _stencil.texture && _depth.texture->_format == VK_FORMAT_D16_UNORM) return @"Depth16Unorm with a stencil attachment";
-    if (descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate) return @"visibility results that accumulate";
+    _accumulateVisibility = descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate;
 
     const bool attached = width != NSUIntegerMax;
     if (!attached && (!descriptor.renderTargetWidth || !descriptor.renderTargetHeight)) return @"neither attachments nor a size";
@@ -149,7 +153,8 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
     _layers = uint32_t(std::max<NSUInteger>(descriptor.renderTargetArrayLength, 1));
     _samples = VkSampleCountFlagBits(std::max<NSUInteger>(attached ? samples : descriptor.defaultRasterSampleCount, 1));
     _visibility = (AdrenoBuffer *)descriptor.visibilityResultBuffer;
-    if (MTLSamplePosition positions[4]; const NSUInteger own = [descriptor getSamplePositions:nullptr count:0]) {
+    if (!std::has_single_bit(uint32_t(_samples)) || uint32_t(_samples) > std::size(_positions)) return @"unsupported sample count";
+    if (MTLSamplePosition positions[8]; const NSUInteger own = [descriptor getSamplePositions:nullptr count:0]) {
         if (own != _samples || own > std::size(positions)) return @"other sample positions than samples";
         [descriptor getSamplePositions:positions count:own];
         for (NSUInteger i = 0; i < own; i++) _positions[i] = {positions[i].x, _turned ? 1 - positions[i].y : positions[i].y};
@@ -183,7 +188,7 @@ VkCommandBuffer RenderPass::beginPart(adreno::Device *gpu) const {
         .sampleLocationsCount = uint32_t(_samples),
         .pSampleLocations = _positions,
     };
-    vkCmdSetSampleLocationsEXT(commands, &positions);
+    if (_ownPositions) vkCmdSetSampleLocationsEXT(commands, &positions);
     return commands;
 }
 
@@ -518,20 +523,56 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
         for (PassPart *part : parts) part->copies.writeBack(commands, hazards);
     }
 
-    bool counted = false;
-    for (PassPart *part : parts) counted |= !part->queries.empty();
-    if (counted) {
+    size_t count = 0;
+    for (PassPart *part : parts) count += part->queries.size();
+    AdrenoBuffer *results = _visibility;
+    if (count) {
+        if (_accumulateVisibility) {
+            if (!adreno::canConvert(commandBuffer->_device->_gpu)) return [commandBuffer failWithoutMemoryFor:@"visibility pipeline"];
+            results = [[AdrenoBuffer alloc] initWithDevice:commandBuffer->_device length:count * 16 options:MTLResourceStorageModeShared];
+            if (!results) return [commandBuffer failWithoutMemoryFor:@"visibility results"];
+            commandBuffer->_upkeep.retain(results);
+        }
         hazards.beginScope();
-        hazards.access(_visibility->_memory, 0, bit(UnitTransfer));
+        if (_accumulateVisibility) hazards.access(_visibility->_memory, bit(UnitCompute), bit(UnitCompute));
+        else hazards.access(_visibility->_memory, 0, bit(UnitTransfer));
         ::record(commands, hazards.take());
         commandBuffer->_upkeep.retain(_visibility);
     }
+    std::vector<uint32_t> batches;
+    std::unordered_set<VkDeviceSize> offsets;
+    uint32_t index = 0;
     for (PassPart *part : parts) {
-        for (const PassPart::Query &query : part->queries)
-            vkCmdCopyQueryPoolResults(commands, query.pool, query.index, 1, _visibility->_buffer, query.offset, sizeof(uint64_t),
+        for (const PassPart::Query &query : part->queries) {
+            VkDeviceSize dst = query.offset;
+            if (dst % 8 || dst > _visibility.length || _visibility.length - dst < 8)
+                return [commandBuffer fail:@"visibility result outside its buffer"];
+            if (_accumulateVisibility) {
+                if (offsets.contains(dst)) {
+                    batches.push_back(index);
+                    offsets.clear();
+                }
+                offsets.insert(dst);
+                static_cast<uint64_t *>(results.contents)[2 * index] = _visibility->_address + dst;
+                dst = 16 * index++ + 8;
+            }
+            vkCmdCopyQueryPoolResults(commands, query.pool, query.index, 1, results->_buffer, dst, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        }
         for (const PassPart::FenceUse &update : part->updates) [commandBuffer updateFence:update.fence after:update.units];
         commandBuffer->_upkeep.absorb(std::move(part->upkeep));
+    }
+    if (index) {
+        batches.push_back(index);
+        uint32_t start = 0;
+        for (uint32_t end : batches) {
+            Barrier ready;
+            ready.add(start ? bit(UnitCompute) : bit(UnitTransfer), bit(UnitCompute));
+            ::record(commands, ready);
+            adreno::convert(commandBuffer->_device->_gpu, commands, adreno::Conversion::Visibility,
+                            results->_address + 16 * start, end - start, 1);
+            start = end;
+        }
     }
     _times.end(commandBuffer);
 }

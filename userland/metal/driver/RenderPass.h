@@ -5,9 +5,11 @@
 #import "CommandBuffer.h"
 #import "Counters.h"
 #import "MeshDraws.h"
+#import "RateMap.h"
 #import "Texture.h"
 
 #include <algorithm>
+#include <array>
 #include <span>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -86,6 +88,7 @@ public:
         });
     }
 
+    AdrenoRateMap *_Nullable rates = nil;
     uint32_t width() const { return _width; }
     uint32_t height() const { return _height; }
     bool isOpenGL() const { return _openGL; }
@@ -97,6 +100,28 @@ public:
     uint32_t tileHeight() const { return _tile[1]; }
     uint32_t samples() const { return _samples; }
     const Attachment &color(unsigned i) const { return _color[i]; }
+
+    // The shader, blend state and attachment fetches all use logical indices. Between parts of the pass,
+    // move each whole attachment (including its load/store and resolve state) to the matching logical slot.
+    using ColorMap = std::array<uint8_t, 8>;
+    static constexpr ColorMap identity = {0, 1, 2, 3, 4, 5, 6, 7};
+    const ColorMap &colorMap() const { return _physical; }
+    unsigned logicalColor(unsigned physical) const {
+        return unsigned(std::ranges::find(_physical, physical) - _physical.begin());
+    }
+    void remapColors(const ColorMap &next) {
+        Attachment previous[8];
+        std::ranges::copy(_color, previous);
+        const uint8_t kept = _kept;
+        _kept = _colors = 0;
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned old = logicalColor(next[i]);
+            _color[i] = previous[old];
+            if (_color[i].texture) _colors = i + 1;
+            if (kept >> old & 1u) _kept |= 1u << i;
+        }
+        _physical = next;
+    }
 
     // The buffer that keeps the imageblock which the application lays out itself with BYTES or fewer to a pixel; nil without memory.
     AdrenoBuffer *_Nullable imageblock(AdrenoDevice *, uint32_t bytes);
@@ -121,9 +146,11 @@ private:
     bool findRows(AdrenoCommandBuffer *);              // false without memory
     void resolveFiltered(AdrenoCommandBuffer *);
 
-    VkSampleLocationEXT _positions[4] = {};            // of the samples in a pixel, where the application chooses them
+    VkSampleLocationEXT _positions[8] = {};            // of the samples in a pixel, where the application chooses them
     bool _ownPositions = false;
+    bool _accumulateVisibility = false;
     Attachment _color[8] = {}, _depth = {}, _stencil = {};
+    ColorMap _physical = identity;
     AdrenoBuffer *_Nullable _rows = nil;               // of resolveFiltered
     PassTimes _times;
     uint32_t _colors = 0, _width = 0, _height = 0, _layers = 1;

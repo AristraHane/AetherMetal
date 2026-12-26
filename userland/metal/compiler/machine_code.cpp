@@ -25,6 +25,9 @@ CodeGenerator::CodeGenerator() : state(std::make_unique<State>()) {
     if (tu_compiler_init(&state->compiler, &state->id, &state->info, &options, state->info.props.max_sets - 1, state->info.props.supports_double_threadsize, shader::ucheTrapBase,
                          vk_default_allocator()) != VK_SUCCESS)
         throw Refusal("The GPU's compiler does not start");
+    // Turnip publishes the common sample count, but A7xx and later expose 8x on individual formats.
+    // NIR must not assume that a loop over texture2d_ms::get_num_samples() ends after four iterations.
+    if (state->compiler.ir3->gen >= 7) state->compiler.ir3->nir_options.max_samples = 8;
 }
 
 CodeGenerator::~CodeGenerator() { tu_compiler_finish(&state->compiler); }

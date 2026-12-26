@@ -3,6 +3,7 @@
 
 // The device's part of Metal 4, argument tables, counter heaps, command buffers and the queue.
 #import "Metal4.h"
+#import "Archive4.h"
 #import "Events.h"
 #import "Queue.h"
 #import "ResidencySet.h"
@@ -15,7 +16,7 @@ Units unitsOfStages(MTLStages stages) {
     if (stages & MTLStageResourceState) return everyUnit;
     if (stages & MTLStageVertex) units |= bit(UnitVertex);
     if (stages & MTLStageFragment) units |= bit(UnitFragment) | bit(UnitAttachment);
-    if (stages & (MTLStageTile | MTLStageObject | MTLStageMesh | MTLStageDispatch | MTLStageAccelerationStructure)) units |= bit(UnitCompute);
+    if (stages & (MTLStageTile | MTLStageObject | MTLStageMesh | MTLStageDispatch | MTLStageMachineLearning | MTLStageAccelerationStructure)) units |= bit(UnitCompute);
     // The driver copies with the transfer hardware or with a compute shader, as it suits the format.
     if (stages & (MTLStageBlit | MTLStageAccelerationStructure)) units |= bit(UnitTransfer) | bit(UnitCompute);
     return units;
@@ -62,11 +63,12 @@ Units unitsOfStages(MTLStages stages) {
     return [[AdrenoArgumentTable alloc] initWithDevice:self descriptor:descriptor];
 }
 - (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error {
-    return [[AdrenoCompiler4 alloc] initWithDevice:self descriptor:descriptor];
+    AdrenoCompiler4 *compiler = [[AdrenoCompiler4 alloc] initWithDevice:self descriptor:descriptor];
+    if (!compiler && error) *error = driverError(@"invalid compiler descriptor or pipeline data set serializer");
+    return compiler;
 }
 - (id<MTL4Archive>)newArchiveWithURL:(NSURL *)url error:(NSError **)error {
-    if (error) *error = driverError(@"no archive has pipelines for this GPU");
-    return nil;
+    return [[AdrenoArchive4 alloc] initWithDevice:self URL:url error:error];
 }
 - (id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor error:(NSError **)error {
     return [[AdrenoCounterHeap alloc] initWithDevice:self descriptor:descriptor error:error];
@@ -74,7 +76,7 @@ Units unitsOfStages(MTLStages stages) {
 - (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type { return type == MTL4CounterHeapTypeTimestamp ? sizeof(uint64_t) : 0; }
 - (uint64_t)queryTimestampFrequency { return NSEC_PER_SEC; }
 - (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor {
-    return [[_MTL4PipelineDataSetSerializer alloc] initWithDevice:self descriptor:descriptor];
+    return [[AdrenoSerializer4 alloc] initWithDevice:self descriptor:descriptor];
 }
 
 @end
@@ -102,19 +104,27 @@ Units unitsOfStages(MTLStages stages) {
     _bindings.setBuffer(address ? _everywhere : nil, address, index, stride);
     _version++;
 }
-// Of an acceleration structure or a function table, whose names are their addresses.
+// The system ML encoder snapshots these bindings before it resolves each tensor.
+- (NSUInteger)bufferBindingCount { return _buffersCount; }
+- (void)getBufferBindings:(MTLResourceID *)bindings bindingCount:(NSUInteger)count {
+    for (NSUInteger i = 0; i < count; i++) bindings[i] = {i < _buffersCount ? _bindings.buffer(unsigned(i)).address : 0};
+}
+// Of a tensor, acceleration structure or function table, whose names are their addresses.
 - (void)setResource:(MTLResourceID)resource atBufferIndex:(NSUInteger)index { [self setAddress:resource._impl atIndex:index]; }
 - (void)setTexture:(MTLResourceID)texture atIndex:(NSUInteger)index {
     if (index >= _texturesCount) return logRefusal(@"texture index outside an argument table");
     const uint32_t slot = uint32_t(texture._impl);
-    AdrenoTexture *bound = nil;
-    if (slot) {
+    id bound = nil;
+    if (slot & shader::poolTextureBit) {
+        bound = textureViewSlot(_everywhere->_device, slot);
+    } else if (slot) {
         auto *textures = _everywhere->_device->_textureIDs;
         @synchronized(textures) { bound = [textures objectForKey:@(slot)]; }
     }
-    _textures[index] = bound;
-    if (bound) _bindings.setTexture(bound, index);
-    else _bindings.setTextureSlot(slot, index);
+    AdrenoTextureViewSlot *entry = [bound isKindOfClass:AdrenoTextureViewSlot.class] ? bound : nil;
+    _textures[index] = entry ? nil : bound;
+    if (_textures[index]) _bindings.setTexture(_textures[index], index);
+    else _bindings.setTextureSlot((slot & shader::poolTextureBit) ? entry.slot : slot, index, entry);
     _version++;
 }
 - (void)setSamplerState:(MTLResourceID)sampler atIndex:(NSUInteger)index {
@@ -173,6 +183,63 @@ Units unitsOfStages(MTLStages stages) {
 - (uint64_t)allocatedSize { return 0; }
 @end
 
+// Metal keeps the actual graph encoder in its preCommit list. Route ordering
+// through the same hazard tracker as our compute and render encoders. The
+// system base encoder on iOS raises for these five synchronization methods.
+@interface AdrenoMLEncoder4 : NSObject <MTL4MachineLearningCommandEncoder>
+- (instancetype)initWithOwner:(AdrenoCommandBuffer4 *)owner graph:(id<MTL4MachineLearningCommandEncoder>)graph;
+@end
+
+@implementation AdrenoMLEncoder4 {
+    AdrenoCommandBuffer4 *_owner;
+    id<MTL4MachineLearningCommandEncoder> _graph;
+    MTLStages _after, _before;
+}
+
+- (instancetype)initWithOwner:(AdrenoCommandBuffer4 *)owner graph:(id<MTL4MachineLearningCommandEncoder>)graph {
+    if (!(self = [super init])) return nil;
+    _owner = owner;
+    _graph = graph;
+    return self;
+}
+- (id<MTL4CommandBuffer>)commandBuffer { return (id)_owner; }
+- (void)setLabel:(NSString *)label { _graph.label = label; }
+- (NSString *)label { return _graph.label; }
+- (void)setPipelineState:(id<MTL4MachineLearningPipelineState>)pipeline { [_graph setPipelineState:pipeline]; }
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)table { [_graph setArgumentTable:table]; }
+- (void)dispatchNetworkWithIntermediatesHeap:(id<MTLHeap>)heap { [_graph dispatchNetworkWithIntermediatesHeap:heap]; }
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)options {
+    [_owner waitFor:after before:before];
+}
+- (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)options {
+    [_owner waitFor:after before:before];
+}
+- (void)barrierAfterStages:(MTLStages)after beforeQueueStages:(MTLStages)before visibilityOptions:(MTL4VisibilityOptions)options {
+    _after |= after;
+    _before |= before;
+}
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)after {
+    [_owner->_work updateFence:(AdrenoFence *)fence after:unitsOfStages(after)];
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)before {
+    _owner->_work->_hazards.beginScope();
+    [_owner->_work waitForFence:(AdrenoFence *)fence before:unitsOfStages(before) | bit(UnitCommand)];
+}
+- (void)insertDebugSignpost:(NSString *)string { [_graph insertDebugSignpost:string]; }
+- (void)pushDebugGroup:(NSString *)string { [_graph pushDebugGroup:string]; }
+- (void)popDebugGroup { [_graph popDebugGroup]; }
+- (void)endEncoding {
+    [_graph endEncoding];
+    if (_before) [_owner waitFor:_after before:_before];
+    _graph = nil;
+    _owner = nil;
+}
+@end
+
+@interface _MTL4CommandBuffer (MLRecording)
+- (void)clearMLCommandEncoderList;
+@end
+
 @implementation AdrenoCommandBuffer4
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device {
@@ -180,6 +247,8 @@ Units unitsOfStages(MTLStages stages) {
     return self;
 }
 - (void)begin __attribute__((objc_direct)) {
+    // preCommit: enumerates a buffer's network encoders. Do not submit them a second time on reuse.
+    if ([self respondsToSelector:@selector(clearMLCommandEncoderList)]) [self clearMLCommandEncoderList];
     _work = (AdrenoCommandBuffer *)[_device->_recorder commandBuffer];
     _beforeCommands = 0;
 }
@@ -211,6 +280,15 @@ Units unitsOfStages(MTLStages stages) {
 }
 - (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)descriptor options:(MTL4RenderEncoderOptions)options {
     return [[AdrenoRenderEncoder4 alloc] initWithCommandBuffer:self descriptor:descriptor options:options];
+}
+- (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
+    // Metal registers the encoder and splits our GPU work with a signal followed by a wait.
+    // preCommit: then schedules the graph between those event values on the ML queue.
+    if (!_work) return nil;
+    id<MTL4MachineLearningCommandEncoder> encoder = [super machineLearningCommandEncoder];
+    if (!encoder) return nil;
+    _work->_upkeep.retain((id)encoder);
+    return [[AdrenoMLEncoder4 alloc] initWithOwner:self graph:encoder];
 }
 - (id<MTL4ComputeCommandEncoder>)computeCommandEncoder { return [[AdrenoComputeEncoder4 alloc] initWithCommandBuffer:self]; }
 - (id)computeCommandEncoderWithSubstreamCount:(uint32_t)count { return [self computeCommandEncoder]; }
@@ -322,12 +400,14 @@ uint64_t ticksOf(CFTimeInterval seconds) {
     [self commit:buffers count:count options:nil];
 }
 - (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])buffers count:(NSUInteger)count options:(MTL4CommitOptions *)options {
-    _MTL4CommitFeedback *feedback = [self preCommit:buffers count:count options:options];
-    if (!count) {
-        const uint64_t now = mach_absolute_time();
-        return [feedback commandBufferComplete:now completionTime:now error:nil executeHandlers:YES];
-    }
     @synchronized(self) {
+        // preCommit schedules ML work on a second queue. Keep its order identical
+        // to the event signals and waits submitted below, even for concurrent callers.
+        _MTL4CommitFeedback *feedback = [self preCommit:buffers count:count options:options];
+        if (!count) {
+            const uint64_t now = mach_absolute_time();
+            return [feedback commandBufferComplete:now completionTime:now error:nil executeHandlers:YES];
+        }
         for (NSUInteger i = 0; i < count; i++) {
             AdrenoCommandBuffer4 *given = (AdrenoCommandBuffer4 *)buffers[i];
             AdrenoCommandBuffer *buffer = [self next];

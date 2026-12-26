@@ -458,6 +458,27 @@ Value fillMemory(const Call &c) {
 // ---- the rest
 
 Value nothing(const Call &) { return {}; }
+// AdrenoRateMap stores three (screen.xy, physical.xy) end points shared by all layers.
+// Interpolate between the same knots as the rasterizer, including for the inverse.
+template <bool inverse>
+Value mapCoordinates(const Call &c) {
+    auto *b = c.b();
+    nir_def *p = c.def(0), *base = c.def(1), *x = nir_imm_vec2(b, 0, 0), *y = x, *result = nullptr;
+    for (unsigned i = 0; i < 3; i++) {
+        nir_def *data = nir_load_global(b, 4, 32, nir_iadd_imm(b, base, i * 16),
+                                        .access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER), .align_mul = 4);
+        nir_def *a = nir_trim_vector(b, data, 2);
+        nir_def *z = nir_vec2(b, nir_channel(b, data, 2), nir_channel(b, data, 3));
+        if (inverse) std::swap(a, z);
+        nir_def *slope = nir_fdiv(b, nir_fsub(b, z, y), nir_fsub(b, a, x));
+        nir_def *mapped = nir_fadd(b, nir_fmul(b, nir_fsub(b, p, x), slope), y);
+        result = i ? nir_bcsel(b, nir_fge(b, p, x), mapped, result) : mapped;
+        x = a;
+        y = z;
+    }
+    return {result};
+}
+
 Value first(const Call &c) { return c.t.get(c.operand(0)); }
 Value zeroOf(const Call &c) { return c.t.zero(c.call.getType()); }
 // A visible function table is a buffer of uint64_t, each a function's handle, or zero.
@@ -659,11 +680,13 @@ Value interpolate(const Call &c) {
 }
 
 constexpr std::pair<const char *, Emit> prefixes[] = {
+    {"get_extent_global_tensor.", emitTensor}, {"get_stride_global_tensor.", emitTensor}, {"get_stride_bytes_global_tensor.", emitTensor},
+    {"get_data_pointer_global_tensor.", emitTensor}, {"get_rank_global_tensor", emitTensor}, {"get_unique_identifier_global_tensor", emitTensor},
     {"interpolate_", interpolate},
     {"set_", emitMesh},     {"simdgroup_matrix_", emitMatrix}, {"convert.", convert}, {"atomic.", atomic}, {"load.device_coherent", coherentLoad}, {"load.system_coherent", coherentLoad}, {"store.device_coherent", coherentStore},
     {"store.system_coherent", coherentStore}, {"get_null_texture", zeroOf}, {"get_null_depth", zeroOf}, {"is_null_texture", isZero}, {"is_null_depth", isZero},
-    {"map_physical_to_screen_coordinates.", first}, {"map_screen_to_physical_coordinates.", first},   // see AdrenoRateMap
-    {"fence_texture", fenceTexture}, {"sample_", emitTexture}, {"read_", emitTexture}, {"write_texture", emitTexture}, {"write_imageblock_slice_to_texture", writeSlice}, {"gather_", emitTexture},
+    {"map_physical_to_screen_coordinates.", mapCoordinates<true>}, {"map_screen_to_physical_coordinates.", mapCoordinates<false>},
+    {"fence_texture", fenceTexture}, {"sample_", emitTexture}, {"read_", emitTexture}, {"block_read_", emitTexture}, {"write_texture", emitTexture}, {"write_imageblock_slice_to_texture", writeSlice}, {"gather_", emitTexture},
     {"atomic_", emitTexture}, {"calculate_", emitTexture}, {"get_width_", emitTexture}, {"get_height_", emitTexture}, {"get_depth_", emitTexture},
     {"intersect", rayTracing}, {"next_intersection", rayTracing}, {"reset_intersection", rayTracing}, {"allocate_intersection", rayTracing}, {"deallocate_intersection", rayTracing},
     {"abort_intersection", rayTracing}, {"commit_", rayTracing}, {"get_candidate_", rayTracing}, {"get_committed_", rayTracing}, {"is_candidate_", rayTracing},

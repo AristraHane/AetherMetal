@@ -24,13 +24,33 @@ Upstream TurnipMetal at v0.15.0 refuses these or has only part of them. Most hav
 | Indirect command buffers | Encoded by kernels as well as by the CPU: draws and dispatches | `icb.*`, `render.icb`, `compute.icb` |
 | Sparse textures | Sparse heaps, mappings made and taken away, mips, residency in shaders (`sparse_sample`) | `sparse.*` |
 | Counters | Timestamps at the bounds of encoders and stages, resolved on the CPU or the GPU, in nanoseconds | `counter.timestamps` |
-| Vertex amplification | Two views | `views.amplification` |
-| Sample positions | Programmable, for 2 and 4 samples | `msaa.positions` |
+| Vertex amplification | Up to eight views | `views.amplification` |
+| Sample positions | Programmable with 2, 4 and 8 samples | `msaa.positions`, `msaa.8x` |
+| Visibility results | Accumulate results across render passes | `render.occlusion` |
+| Block reads | Horizontal and vertical texel pairs, signed offsets and clamp to edge with a constant sampler | `apple7.block_read` |
+| Variable rasterization rate | Separable maps with up to three intervals per axis, CPU and shader coordinate conversion | `views.rate_map` |
 | Resolve filters | Depth and stencil | `msaa.depth_filters`, `msaa.stencil_filter` |
 | Shader core | Barycentric coordinates, pull-model interpolation, votes and ballots, quad-group scans, SIMD-group matrices, floating-point atomics, 64-bit atomics in buffers | `apple7.*`, `simd.*`, `atomic.*` |
 | Texture formats | BC, ASTC HDR, read-write textures of tier 2 | the tables in `formats.m`, `texture.read_write` |
 | OpenGL ES | What the system's OpenGL ES renderer asks of a Metal driver: images of windows, which way up they are, points and lines | – |
 | Displays | Shared events between the window server and the display driver (`GPU_SWAP_EVENTS`), which Core Animation uses once Apple7 is claimed | – |
+
+## 8× MSAA on Adreno 840
+
+[Turnip checks sample counts per format](https://github.com/GameNative/mesa-turnip/blob/upstream-main/src/freedreno/vulkan/tu_formats.cc#L642-L658).
+On the tested A8xx device, 8× uses the GPU's multisample attachments. The test renders a sloping triangle, reads each
+sample, counts covered samples and compares the result with the resolved pixel. It requires all nine coverage levels
+from zero through eight. It also compares all eight default positions with the shader's results and checks the
+individual sample values written through a `0xa5` sample mask. Two additional patterns exercise programmable sample locations along both axes.
+
+| Path | Tested formats |
+| --- | --- |
+| Colour, per-sample reads and resolve | R8Unorm, RGBA8Unorm, BGRA8Unorm, RGB10A2Unorm, RGBA16Float, RG32Float |
+| Depth, sample zero, minimum and maximum | Depth16Unorm, Depth32Float, Depth32Float_Stencil8 |
+
+Use an optimal 2D render attachment with at most 64 bits per texel. Storage images and 128-bit formats such as RGBA32Float
+and RGBA32Uint are excluded. The pipeline and image checks reject wider formats. There is no split-attachment fallback.
+This feature is available independently of the [Apple GPU family](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
 
 ## Metal 4
 
@@ -42,6 +62,15 @@ Upstream TurnipMetal at v0.15.0 refuses these or has only part of them. Most hav
 - Synchronous and asynchronous compilation, function constants, static and binary linking. Render pipeline specialisation covers
   colour formats, blending and write masks. The driver leaves the flags for general pipeline state object (PSO) specialisation
   and late-bound render targets off.
+- Texture view pools support swizzled mips, buffer views and copying entries. Compute dispatch can take a thread count
+  from a GPU buffer, including a final partial threadgroup.
+- Pipeline data sets record scripts and binaries. Archive lookups for compute and render pipelines can require a cache hit.
+  Compiler lookup lists can fall back to compilation on a miss.
+- Tensor resources support explicit strides, GPU copies, reshaping and CPU transfers. The global MSL tensor path uses
+  a GPU descriptor for each tensor's plane addresses, dimensions and strides. See the tests for the covered types.
+- The system compiler specialises a packaged network. The driver supplies tensor bindings, command ordering, barriers
+  and fences. A three-dispatch ReLU test checks data before and after inference and reuses the command buffer.
+  Coverage of other operators, shapes and multi-model workloads is unknown.
 - Timestamp heaps with CPU and GPU resolves. Other counter types and sampling individual command batches are unavailable.
 
 Placement sparse buffers and textures need kernel support for sparse bindings. Check `supportsPlacementSparse` and query the tile size
@@ -50,25 +79,25 @@ If a heap is created first, the pool holds the larger of 16 MiB and the heap siz
 the pool at 16 MiB. Later heaps must fit in the remaining space. The queue can update or copy mappings. Copies keep the source
 mapped and the two resources share writes.
 
-Metal 4 machine learning pipelines, tensor operations, archives, conditional execution and acceleration structure serialisation are
-unsupported. For indirect compute, dispatch threadgroups with an explicit threadgroup size.
+Remaining limits include standalone binary function archives, inline tensors, sub-byte transfers starting inside a byte,
+conditional execution and acceleration structure serialisation. A colour attachment remap cannot split an active visibility query.
 
 ## Limits
 
 These are refused or missing today:
 
-- **MSAA**: 2 and 4 samples. The driver does not offer 8.
-- **Lossy texture compression** (Apple8) and everything that later Apple families add.
+- **Lossy texture compression** (Apple8). Later family identifiers remain disabled.
 - **64-bit atomics on textures.**
-- **Ray tracing**: no curves, motion or instances of instances, no serialising of acceleration structures, no refit that changes only the
-  data of primitives, and no writing of geometry back.
+- **Ray tracing**: no curves, motion or instances of instances, no serialising of acceleration structures, and no writing of geometry back.
 - **Mesh shaders** need a separate hardware pass to see earlier vertex or fragment writes. An explicit Metal 4 barrier between
   those stages splits the pass, which is unavailable during a visibility query. For GPU-determined mesh counts, the initial
   memory estimate is 64 MiB. Mesh draws in indirect command buffers are refused.
 - **Tile shaders**: a dispatch ends the hardware's render pass and starts another, so they cost more than on Apple's GPUs. Not with
   several samples, and not with the eighth colour attachment.
 - **Vertex amplification** together with indirect command buffers or mesh shaders.
-- **Rasterization rate maps** are accepted but have no effect: every rate is 1. Pictures are right, only not cheaper.
+- **Rasterization rate maps** use the highest requested rate within each interval across layers, rounded up to whole pixels.
+  Rendering uses up to nine clipped viewports per draw. This can repeat vertex work and vertex shader side effects.
+  A smaller physical image does not guarantee a faster frame.
 - **Sparse textures** require single-sample colour formats in 2D, 2D array, cube or cube array textures. Sparse depth attachments are unavailable.
 - **Custom border colours, YCbCr 12-bit formats.**
 - Tiles and raster order groups are answered with *no* to Core Animation's private questions for them, on purpose: it would use them for

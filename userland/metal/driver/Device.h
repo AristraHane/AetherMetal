@@ -8,14 +8,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class AdrenoBuffer, AdrenoMemory, AdrenoQueue, AdrenoTexture;
+@class AdrenoBuffer, AdrenoMemory, AdrenoQueue, AdrenoTexture, AdrenoTextureViewPool;
 
 // The one Metal device of a process.
 @interface AdrenoDevice : _MTLDevice <MTLDeviceSPI> {
 @public
     adreno::Device *_gpu;
     std::atomic<uint64_t> _allocatedBytes;
-    NSMapTable<NSNumber *, AdrenoTexture *> *_textureIDs; // weak values, for IDs handed to a client
+    NSMapTable<NSNumber *, id> *_textureIDs;          // weak AdrenoTexture or AdrenoTextureViewSlot, indexed by GPU ID
+    NSHashTable<AdrenoTextureViewPool *> *_Nullable _texturePools; // weak, for slots bound before they have a view
     __weak AdrenoMemory *_placementMemory;             // only while a placement sparse heap or resource exists
     dispatch_once_t _metal4;                           // the two below, once Metal 4 is asked for
     AdrenoBuffer *_everywhere;
