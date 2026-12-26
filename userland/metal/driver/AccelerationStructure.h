@@ -19,9 +19,10 @@ struct PrimitiveGroup {
     VkAccelerationStructureKHR _structure;
     VkBuffer _buffer;                                  // over its memory
     uint64_t _address;
-    NSUInteger _bytes;
+    NSUInteger _bytes, _refitBytes;                    // the reservation can exceed the extent of live nodes
     // Of what it holds once the commands encoded so far have run:
     bool _isOfInstances;
+    bool _gpuGroups;                                  // geometry count and table offsets are in a restored BVH
     std::vector<PrimitiveGroup> _groups;
     AdrenoBuffer *_Nullable _side;                     // its shader::GeometrySide array and the primitives' data
     NSArray *_Nullable _instanced;                     // the structures in it, whose memory its own points to

@@ -705,7 +705,10 @@ static GTStatus metal4(NSMutableString *v, int what) {
 T(m4_compute) { return metal4(v, 0); }
 T(m4_render) { return metal4(v, 1); }
 
-T(m4_ray) {
+#include "metal4_serialization.inc"
+#include "metal4_tools.inc"
+
+static GTStatus ray4(NSMutableString *v, BOOL archive) {
     Test4 t = start4();
     rt();
     id<MTLBuffer> vertices = soup();
@@ -744,6 +747,7 @@ T(m4_ray) {
         row[i].mask = 0xff;
         row[i].options = MTLAccelerationStructureInstanceOptionOpaque;
         row[i].accelerationStructureID = bottom.gpuResourceID;
+        row[i].userID = 97001 + i;
     }
     MTL4InstanceAccelerationStructureDescriptor *instances = [MTL4InstanceAccelerationStructureDescriptor new];
     instances.instanceDescriptorBuffer = MTL4BufferRangeMake(rows.gpuAddress, rows.length);
@@ -776,6 +780,20 @@ T(m4_ray) {
                visibilityOptions:MTL4VisibilityOptionDevice];
     [e writeCompactedAccelerationStructureSize:bottom toBuffer:MTL4BufferRangeMake(compact.gpuAddress + 8, 8)];
     [e buildAccelerationStructure:top descriptor:instances scratchBuffer:work];
+    if (archive) {
+        [e endEncoding];
+        [t.buffer endCommandBuffer];
+        run4(t.queue, t.buffer);
+        id<MTLAccelerationStructure> restored = [gDev newAccelerationStructureWithSize:bottom.size];
+        id<MTLAccelerationStructure> scene = [gDev newAccelerationStructureWithSize:top.size];
+        NEED(restored && scene, @"no room for restored BVHs");
+        store4(&t, bottom, top, restored, scene, clone, v);
+        bottom = restored;
+        top = scene;
+        [t.allocator reset];
+        [t.buffer beginCommandBufferWithAllocator:t.allocator];
+        e = [t.buffer computeCommandEncoder];
+    }
     [e barrierAfterEncoderStages:MTLStageAccelerationStructure beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [e setComputePipelineState:pipeline];
     [e setArgumentTable:t.table];
@@ -827,6 +845,15 @@ T(m4_ray) {
     SAY(@", %d hits verified after clone and in-place payload refits", checked);
     return GT_PASS;
 }
+
+T(m4_ray) { return ray4(v, NO); }
+#if TARGET_OS_IOS
+T(m4_serialization) {
+    if (!gTry)
+        gt_skip(@"requires the embedded driver archive format");
+    return ray4(v, YES);
+}
+#endif
 
 // ---- the system's libraries ----
 T(mps) {
@@ -947,14 +974,19 @@ const GTest gt_new[] = {{"tile.programmable_blending", framebuffer_fetch},
                         {"metal4.mesh", m4_mesh},
                         {"metal4.tile", m4_tile},
                         {"metal4.compiler", m4_compiler},
+                        {"metal4.specialize", m4_specialize},
+                        {"metal4.fill", m4_fill},
                         {"metal4.sparse", m4_sparse},
                         {"metal4.views", m4_views},
                         {"metal4.archive", m4_archive},
+                        {"metal4.binary_archive", m4_binary_archive},
                         {"metal4.msltensor", m4_msltensor},
                         {"metal4.ml", m4_ml},
                         {"metal4.tensor", m4_tensor},
 #if TARGET_OS_IOS
                         {"metal4.drawable", m4_drawable},
+                        {"metal4.serialization", m4_serialization},
+                        {"metal4.tools", m4_tools},
 #endif
                         {"lib.mps", mps},
                         {"lib.core_image", core_image},

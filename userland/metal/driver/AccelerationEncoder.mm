@@ -34,6 +34,12 @@ struct Addition {
 
 }  // namespace
 
+@protocol AdrenoBVHSizes
+@property(readonly) NSUInteger version;
+@property NSUInteger headerBufferSize, innerNodeBufferSize, leafNodeBufferSize, primitiveBufferSize;
+@property NSUInteger geometryBufferSize, instanceTransformBufferSize, perPrimitiveDataBufferSize, controlPointBufferSize;
+@end
+
 @implementation AdrenoAccelerationEncoder {
     PassTimes _times;
     AdrenoCommandBuffer *__unsafe_unretained _owner;
@@ -156,8 +162,7 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
 }
 
 // The side table of a new structure: false when there is no memory for one, and none when its geometries need nothing of it.
-- (bool)makeSide:(AdrenoBuffer *__strong *)made of:(const Blueprint &)blueprint __attribute__((objc_direct)) {
-    bool needed = false;
+- (bool)makeSide:(AdrenoBuffer *__strong *)made of:(const Blueprint &)blueprint force:(bool)needed __attribute__((objc_direct)) {
     VkDeviceSize bytes = blueprint.sides.size() * sizeof(shader::GeometrySide);
     for (size_t i = 0; i < blueprint.sides.size(); i++) {
         const NSUInteger extra = alignUp(blueprint.data[i].bytes, 16);
@@ -237,7 +242,8 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     if (!target) return;
     Blueprint blueprint(descriptor, _device, MTLAccelerationStructureRefitOptionPerPrimitiveData);
     if (blueprint.problem ?: blueprint.missing) return [_owner fail:blueprint.problem ?: blueprint.missing];
-    if (source->_isOfInstances || blueprint.isOfInstances() || source->_groups.size() != blueprint.geometries.size())
+    if (source->_isOfInstances || blueprint.isOfInstances() ||
+        (!source->_gpuGroups && source->_groups.size() != blueprint.geometries.size()))
         return [_owner fail:@"per-primitive refit requires matching primitive geometries"];
     for (size_t i = 0; i < source->_groups.size(); i++) {
         const auto &group = source->_groups[i];
@@ -245,8 +251,15 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
             return [_owner fail:@"per-primitive refit changes the geometry type or primitive count"];
         blueprint.sides[i].tableOffset = group.tableOffset;
     }
+    // Restored tables have no CPU copy. Preserve their intersection function offsets on the GPU.
+    auto *prior = source->_gpuGroups ? source->_side : nil;
+    if (prior && blueprint.sides.size() > prior->_length / sizeof(shader::GeometrySide))
+        return [_owner fail:@"more geometries than fit in the restored table"];
+    if (source->_gpuGroups && !blueprint.sides.empty()) {
+        for (auto &one : blueprint.sides) one.tableOffset = 0;
+    }
     AdrenoBuffer *side = nil;
-    if (![self makeSide:&side of:blueprint]) return [_owner failWithoutMemoryFor:@"refitted primitive data"];
+    if (![self makeSide:&side of:blueprint force:prior && !blueprint.sides.empty()]) return [_owner failWithoutMemoryFor:@"refitted primitive data"];
     if (target != source) {
         [self copyAccelerationStructure:source toAccelerationStructure:target];
         if (_owner->_failure) return;
@@ -258,6 +271,15 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     if (side) {
         _owner->_upkeep.retain(side);
         [self fill:side of:blueprint];
+        if (prior) {
+            _owner->_upkeep.retain(prior);
+            std::vector<VkBufferCopy> offsets;
+            for (size_t i = 0; i < blueprint.sides.size(); ++i) {
+                const uint64_t offset = i * sizeof(shader::GeometrySide);
+                offsets.push_back({offset, offset, sizeof(uint32_t)});
+            }
+            if (!offsets.empty()) vkCmdCopyBuffer(_commands, prior->_buffer, side->_buffer, uint32_t(offsets.size()), offsets.data());
+        }
     }
     const uint64_t address = side ? side->_address : 0;
     _additions.push_back({.structure = target->_buffer, .side = _owner->_upkeep.copy(&address, sizeof address)});
@@ -301,7 +323,7 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     const uint64_t scratch = [self scratch:scratchBuffer offset:scratchOffset length:length bytes:sizes.scratch + sizes.instances];
     if (!scratch) return [_owner fail:@"an acceleration structure with less scratch memory than accelerationStructureSizesWithDescriptor: says"];
     AdrenoBuffer *side = keptSide;
-    if (!adreno::canBuild(_device->_gpu) || (!side && ![self makeSide:&side of:blueprint]))
+    if (!adreno::canBuild(_device->_gpu) || (!side && ![self makeSide:&side of:blueprint force:false]))
         return [_owner failWithoutMemoryFor:@"an acceleration structure"];
 
     [self beginScope];
@@ -337,6 +359,8 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
         const uint64_t address = side->_address;
         _additions.push_back({.structure = structure->_buffer, .side = _owner->_upkeep.copy(&address, sizeof address)});
     }
+    structure->_refitBytes = (blueprint.flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) ? sizes.structure : 0;
+    structure->_gpuGroups = false;
     structure->_groups.clear();
     for (size_t i = 0; i < blueprint.sides.size(); i++)
         structure->_groups.push_back({blueprint.geometries[i].geometryType, blueprint.counts[i], blueprint.sides[i].tableOffset});
@@ -378,7 +402,7 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
 - (void)copy:(id)from to:(id)to mode:(VkCopyAccelerationStructureModeKHR)mode __attribute__((objc_direct)) {
     AdrenoAccelerationStructure *source = [self structure:from], *destination = source ? [self structure:to] : nil;
     if (!destination || source == destination) return;
-    if (mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR && destination->_bytes < source->_bytes)
+    if (destination->_bytes < (mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR ? source->_bytes : source->_refitBytes))
         return [_owner fail:@"a copy of an acceleration structure to a smaller one"];
     if (!adreno::canBuild(_device->_gpu)) return [_owner failWithoutMemoryFor:@"the copy of an acceleration structure"];
     [self beginScope];
@@ -395,6 +419,8 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     vkCmdCopyAccelerationStructureKHR(_commands, &info);
     _unfinished = true;
     destination->_groups = source->_groups;
+    destination->_gpuGroups = source->_gpuGroups;
+    destination->_refitBytes = source->_refitBytes;
     [self set:destination side:source->_side instanced:source->_instanced isOfInstances:source->_isOfInstances];
 }
 - (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)source toAccelerationStructure:(id<MTLAccelerationStructure>)destination {
@@ -416,11 +442,236 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
     [self use:structure reads:bit(UnitTransfer) writes:0];
     [self use:target reads:0 writes:bit(UnitTransfer)];
     [self startScope];
-    const VkBufferCopy region = {shader::structureCompactedSize, offset, type == MTLDataTypeULong ? sizeof(uint64_t) : sizeof(uint32_t)};
-    vkCmdCopyBuffer(_commands, structure->_buffer, target->_buffer, 1, &region);
+    const uint64_t bytes = type == MTLDataTypeULong ? sizeof(uint64_t) : sizeof(uint32_t);
+    if (structure->_refitBytes) {
+        const Slice reserved = _owner->_upkeep.copy(&structure->_refitBytes, bytes);
+        const VkBufferCopy region = {reserved.offset, offset, bytes};
+        vkCmdCopyBuffer(_commands, reserved.buffer, target->_buffer, 1, &region);
+    } else {
+        const VkBufferCopy region = {shader::structureCompactedSize, offset, bytes};
+        vkCmdCopyBuffer(_commands, structure->_buffer, target->_buffer, 1, &region);
+    }
 }
 - (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)structure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
     [self writeCompactedAccelerationStructureSize:structure toBuffer:buffer offset:offset sizeDataType:MTLDataTypeUInt];
+}
+
+// ---- portable within this driver's BVH format
+
+// Serialization keeps the full allocation size in the prefix so callers can allocate a destination
+// without any knowledge of Turnip. Only initialized BVH bytes are copied into the archive.
+- (adreno::AccelerationArchive)info:(AdrenoAccelerationStructure *)as __attribute__((objc_direct)) {
+    using namespace adreno;
+    const uint64_t side = as->_side ? as->_side->_length : 0;
+    const uint64_t bytes = alignUp(as->_bytes, 16);
+    const uint64_t total = sizeof(AccelerationArchive) + bytes + side;
+    if (bytes < shader::instanceStride || total > UINT32_MAX || (side & 15)) {
+        [_owner fail:@"unsupported acceleration structure archive size"];
+        return {};
+    }
+    return {archiveSignature, as->_isOfInstances, total, bytes, uint32_t(side), 0};
+}
+
+- (NSUInteger)available:(AdrenoBuffer *)buffer from:(NSUInteger)offset length:(NSUInteger)length
+                 atLeast:(NSUInteger)needed __attribute__((objc_direct)) {
+    if (![buffer isKindOfClass:AdrenoBuffer.class] || offset > buffer->_length || !(buffer->_address + offset) ||
+        (buffer->_address + offset) % 4 || std::min(length, buffer->_length - offset) < needed) {
+        [_owner fail:@"invalid acceleration structure archive range"];
+        return 0;
+    }
+    return std::min(length, buffer->_length - offset);
+}
+
+- (void)archiveInfo:(id)structure buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset length:(NSUInteger)length sizeOnly:(bool)sizeOnly {
+    auto *as = [self structure:structure];
+    if (!as) return;
+    auto info = [self info:as];
+    // Both size queries write one uint32. The data query writes the 24-byte prefix.
+    const uint64_t bytes = sizeOnly ? sizeof(uint32_t) : offsetof(adreno::AccelerationArchive, sideBytes);
+    auto *target = (AdrenoBuffer *)buffer;
+    if (!info.serializedSize || ![self available:target from:offset length:length atLeast:bytes]) return;
+    [self beginScope];
+    [self use:target reads:0 writes:bit(UnitTransfer)];
+    [self startScope];
+    const void *valueBytes = sizeOnly ? static_cast<const void *>(&info.serializedSize) : &info;
+    const Slice value = _owner->_upkeep.copy(valueBytes, bytes);
+    const VkBufferCopy region = {value.offset, offset, bytes};
+    vkCmdCopyBuffer(_commands, value.buffer, target->_buffer, 1, &region);
+}
+
+- (void)restoredSize:(id<MTLBuffer>)source offset:(NSUInteger)offset length:(NSUInteger)length
+            toBuffer:(id<MTLBuffer>)target offset:(NSUInteger)out length:(NSUInteger)outLength {
+    auto *src = (AdrenoBuffer *)source, *dst = (AdrenoBuffer *)target;
+    if (![self available:src from:offset length:length atLeast:offsetof(adreno::AccelerationArchive, sideBytes)] ||
+        ![self available:dst from:out length:outLength atLeast:sizeof(uint32_t)]) return;
+    [self beginScope];
+    [self use:src reads:bit(UnitTransfer) writes:0];
+    [self use:dst reads:0 writes:bit(UnitTransfer)];
+    [self startScope];
+    const VkBufferCopy region = {offset + offsetof(adreno::AccelerationArchive, structureSize), out, sizeof(uint32_t)};
+    vkCmdCopyBuffer(_commands, src->_buffer, dst->_buffer, 1, &region);
+}
+
+- (void)archive:(id)structure references:(NSArray *)references buffer:(id<MTLBuffer>)buffer
+         offset:(NSUInteger)offset length:(NSUInteger)length reading:(bool)reading {
+    using namespace adreno;
+    auto *as = [self structure:structure];
+    auto *file = (AdrenoBuffer *)buffer;
+    if (!as) return;
+    auto info = [self info:as];
+    if (!info.serializedSize) return;
+    const bool instances = references != nil;
+    if ((!reading && instances != as->_isOfInstances) || references.count > UINT32_MAX / sizeof(ArchiveReference))
+        return [_owner fail:@"invalid acceleration structure archive references"];
+    const uint64_t base = sizeof(info) + info.structureSize;
+    const uint64_t available = [self available:file from:offset length:length atLeast:reading ? base : info.serializedSize];
+    if (!available) return;
+    const uint64_t start = file->_address + offset;
+    if (start < as->_address + info.structureSize && as->_address < start + available)
+        return [_owner fail:@"overlapping acceleration structure and archive"];
+    auto *side = as->_side;
+    if (reading) {
+        // Reserve the maximum side table that fits the supplied range. The shader checks the
+        // exact size, signature, allocation size and kind before doing any relocation.
+        const uint64_t capacity = instances ? 0 : (available - base) & ~uint64_t(15);
+        if (capacity > UINT32_MAX - base || capacity > _device->_gpu->limits.maxBufferBytes)
+            return [_owner fail:@"acceleration structure archive payload too large"];
+        info.instances = instances;
+        info.sideBytes = uint32_t(capacity);
+        side = capacity ? [[AdrenoBuffer alloc] initWithDevice:_device length:capacity
+                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked] : nil;
+        if (capacity && !side) return [_owner failWithoutMemoryFor:@"restored primitive data"];
+    }
+    ArchiveRows rows = {.info = info, .archive = start, .structure = as->_address, .side = side ? side->_address : 0,
+                        .known = uint32_t(references.count), .groups = reading ? 0u : uint32_t(as->_groups.size())};
+    Upkeep &upkeep = _owner->_upkeep;
+    if (rows.known) {
+        const Slice table = upkeep.allocate(sizeof(ArchiveReference) * rows.known);
+        auto *entries = static_cast<ArchiveReference *>(table.contents);
+        uint32_t i = 0;
+        for (id item in references) {
+            auto *one = [self structure:item];
+            if (!one || one->_isOfInstances || one == as) return [_owner fail:@"invalid primitive in an instance archive"];
+            entries[i] = {one->_address, i, 0};
+            ++i;
+        }
+        if (!reading) std::stable_sort(entries, entries + i, [](const auto &a, const auto &b) { return a.address < b.address; });
+        rows.references = table.address;
+    }
+    [self finish];
+    [self beginScope];
+    [self use:as reads:reading ? 0 : bit(UnitCompute) writes:reading ? builder : 0];
+    [self use:file reads:reading ? bit(UnitCompute) : 0 writes:reading ? 0 : bit(UnitCompute)];
+    if (side) upkeep.retain(side);
+    for (AdrenoAccelerationStructure *one in references) [self use:one reads:bit(UnitCompute) writes:0];
+    [self startScope];
+    const uint32_t records = (info.structureSize + info.sideBytes) / 16;
+    convert(_device->_gpu, _commands, reading ? Conversion::Deserialize : Conversion::Serialize,
+            upkeep.copy(&rows, sizeof rows).address, std::min(records, archiveWidth), (records + archiveWidth - 1) / archiveWidth);
+    if (reading) {
+        as->_groups.clear();
+        as->_gpuGroups = !instances;
+        as->_refitBytes = as->_bytes;                  // the serialized structure may have allowed refitting
+        [self set:as side:side instanced:[references copy] isOfInstances:instances];
+    }
+}
+
+- (void)serializePrimitiveAccelerationStructure:(id)structure toBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset {
+    [self archive:structure references:nil buffer:buffer offset:offset length:NSUIntegerMax reading:false];
+}
+- (void)serializeInstanceAccelerationStructure:(id)structure primitiveAccelerationStructures:(NSArray *)references
+                                      toBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset {
+    [self archive:structure references:references ?: @[] buffer:buffer offset:offset length:NSUIntegerMax reading:false];
+}
+- (void)serializeAccelerationStructure:(id)structure toBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset {
+    auto *as = [self structure:structure];
+    if (!as) return;
+    if (as->_isOfInstances && !as->_instanced) return [_owner fail:@"serialization of indirect instances requires a reference list"];
+    [self archive:as references:as->_instanced buffer:buffer offset:offset length:NSUIntegerMax reading:false];
+}
+- (void)deserializeAccelerationStructure:(id)structure fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset {
+    [self archive:structure references:nil buffer:buffer offset:offset length:NSUIntegerMax reading:true];
+}
+- (void)deserializeAccelerationStructure:(id)structure primitiveAccelerationStructures:(NSArray *)references
+                              fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset {
+    [self archive:structure references:references buffer:buffer offset:offset length:NSUIntegerMax reading:true];
+}
+- (void)deserializePrimitiveAccelerationStructure:(id)structure fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset {
+    [self archive:structure references:nil buffer:buffer offset:offset length:NSUIntegerMax reading:true];
+}
+- (void)deserializeInstanceAccelerationStructure:(id)structure primitiveAccelerationStructures:(NSArray *)references
+                                      fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset {
+    [self archive:structure references:references ?: @[] buffer:buffer offset:offset length:NSUIntegerMax reading:true];
+}
+- (void)writeSerializedAccelerationStructureSize:(id)structure toBuffer:(id<MTLBuffer>)buffer sizeBufferOffset:(NSUInteger)offset {
+    [self archiveInfo:structure buffer:buffer offset:offset length:NSUIntegerMax sizeOnly:true];
+}
+- (void)writeAccelerationStructureSerializationData:(id)structure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+    [self archiveInfo:structure buffer:buffer offset:offset length:NSUIntegerMax sizeOnly:false];
+}
+- (void)writeDeserializedAccelerationStructureSize:(id<MTLBuffer>)serialized serializedOffset:(NSUInteger)from
+                                          toBuffer:(id<MTLBuffer>)buffer sizeBufferOffset:(NSUInteger)offset {
+    [self restoredSize:serialized offset:from length:NSUIntegerMax toBuffer:buffer offset:offset length:NSUIntegerMax];
+}
+
+// ---- traversal and debugger queries
+
+- (void)measure:(id)structure buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset length:(NSUInteger)length version:(NSUInteger)version {
+    using namespace adreno;
+    auto *as = [self structure:structure];
+    auto *target = (AdrenoBuffer *)buffer;
+    GenericSizes counts = {.header = version == 5 ? 92u : version == 4 ? 84u : version ? 80u : 0u};
+    const NSUInteger output = version ? sizeof(counts) : sizeof(uint32_t);
+    if (!as || ![self available:target from:offset length:length atLeast:output]) return;
+    if (as->_bytes < shader::instanceStride || as->_bytes > UINT32_MAX || (as->_side && as->_side->_length > UINT32_MAX))
+        return [_owner fail:@"unsupported acceleration structure query size"];
+    if (!canConvert(_device->_gpu)) return [_owner failWithoutMemoryFor:@"BVH measurement"];
+    [self finish];
+    [self beginScope];
+    [self use:as reads:bit(UnitCompute) writes:0];
+    [self use:target reads:0 writes:bit(UnitTransfer)];
+    [self startScope];
+    const auto result = _owner->_upkeep.copy(&counts, sizeof counts);
+    const uint32_t groups = as->_isOfInstances ? 0 : as->_gpuGroups ? UINT32_MAX : uint32_t(as->_groups.size());
+    const MeasureRows rows = {as->_address, result.address, uint32_t(as->_bytes), groups,
+                              as->_side ? uint32_t(as->_side->_length) : 0u, as->_isOfInstances, uint32_t(version)};
+    const uint32_t nodes = rows.bytes / 64;
+    convert(_device->_gpu, _commands, Conversion::Measure, _owner->_upkeep.copy(&rows, sizeof rows).address,
+            std::min(nodes, archiveWidth), (nodes + archiveWidth - 1) / archiveWidth);
+    barrier(_commands, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    const VkBufferCopy region = {result.offset, offset, output};
+    vkCmdCopyBuffer(_commands, result.buffer, target->_buffer, 1, &region);
+}
+
+- (void)writeAccelerationStructureTraversalDepth:(id)structure toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
+    [self measure:structure buffer:buffer offset:offset length:NSUIntegerMax version:0];
+}
+- (void)writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure toBuffer:(id<MTLBuffer>)buffer sizesBufferOffset:(NSUInteger)offset {
+    [self measure:structure buffer:buffer offset:offset length:NSUIntegerMax version:5];
+}
+- (BOOL)writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure into:(id)destination {
+    if (![destination isKindOfClass:NSClassFromString(@"MTLGenericBVHBufferSizesSPI")]) return NO;
+    id<AdrenoBVHSizes> sizes = destination;
+    const NSUInteger version = sizes.version;
+    if (version < 1 || version > 5) return NO;
+    auto *data = [[AdrenoBuffer alloc] initWithDevice:_device length:sizeof(adreno::GenericSizes) options:MTLResourceStorageModeShared];
+    if (!data) return NO;
+    [self measure:structure buffer:data offset:0 length:data->_length version:version];
+    if (_owner->_failure) return NO;
+    [_owner addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.error) return;
+        const auto &s = *static_cast<const adreno::GenericSizes *>(data.contents);
+        sizes.headerBufferSize = s.header;
+        sizes.innerNodeBufferSize = s.inner;
+        sizes.leafNodeBufferSize = s.leaves;
+        sizes.primitiveBufferSize = s.primitives;
+        sizes.geometryBufferSize = s.geometries;
+        sizes.instanceTransformBufferSize = s.transforms;
+        sizes.perPrimitiveDataBufferSize = s.data;
+        sizes.controlPointBufferSize = s.controlPoints;
+    }];
+    return YES;
 }
 
 // ---- what there is not
@@ -432,19 +683,6 @@ isOfInstances:(bool)isOfInstances __attribute__((objc_direct)) {
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
 
 // Structures in a form to save: none.
-REFUSED(serializeAccelerationStructure:(id)structure toBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset)
-REFUSED(serializePrimitiveAccelerationStructure:(id)structure toBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset)
-REFUSED(serializeInstanceAccelerationStructure:(id)structure primitiveAccelerationStructures:(NSArray *)instanced
-                                      toBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset)
-REFUSED(deserializeAccelerationStructure:(id)structure fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset)
-REFUSED(deserializeAccelerationStructure:(id)structure primitiveAccelerationStructures:(NSArray *)instanced
-                              fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset)
-REFUSED(deserializePrimitiveAccelerationStructure:(id)structure fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset)
-REFUSED(deserializeInstanceAccelerationStructure:(id)structure primitiveAccelerationStructures:(NSArray *)instanced
-                                      fromBuffer:(id<MTLBuffer>)buffer serializedBufferOffset:(NSUInteger)offset)
-REFUSED(writeSerializedAccelerationStructureSize:(id)structure toBuffer:(id<MTLBuffer>)buffer sizeBufferOffset:(NSUInteger)offset)
-REFUSED(writeDeserializedAccelerationStructureSize:(id<MTLBuffer>)serialized serializedOffset:(NSUInteger)from
-                                          toBuffer:(id<MTLBuffer>)buffer sizeBufferOffset:(NSUInteger)offset)
 REFUSED(writeDeserializedPrimitiveAccelerationStructureSizes:(id<MTLBuffer>)serialized serializedOffset:(NSUInteger)from
                                                     toBuffer:(id<MTLBuffer>)buffer sizesBufferOffset:(NSUInteger)offset)
 REFUSED(writeGeometryOfAccelerationStructure:(id)structure toBuffer:(id<MTLBuffer>)buffer geometryBufferOffset:(NSUInteger)offset)

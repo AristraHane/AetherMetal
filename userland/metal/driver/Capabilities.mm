@@ -73,8 +73,8 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsMTL4RenderCommandEncoder { return YES; }
 - (BOOL)supportsMTL4Compiler { return YES; }
 - (BOOL)supportsMTL4Counters { return YES; }
-- (BOOL)supportsMTL4PSOSpecialization { return NO; }
-- (BOOL)supportsMTL4LateBoundRenderTargets { return NO; }
+- (BOOL)supportsMTL4PSOSpecialization { return YES; }
+- (BOOL)supportsMTL4LateBoundRenderTargets { return YES; }
 - (BOOL)supportsMTL4PlacementSparse { return self.supportsPlacementSparse; }
 
 - (BOOL)supportsFeatureSet:(NSUInteger)set {

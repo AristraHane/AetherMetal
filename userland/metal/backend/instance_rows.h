@@ -20,6 +20,38 @@ struct InstanceRows {
     uint32_t rowMajor;                                 // matrices of three rows of 4, not four columns of 3
 };
 
+// This opaque format belongs to this driver. An archive contains this prefix, a copy of Turnip's
+// structure with relative addresses, and the optional table of primitive payloads.
+struct AccelerationArchive {
+    uint32_t signature, instances;
+    uint64_t serializedSize, structureSize;
+    uint32_t sideBytes, reserved;
+};
+static_assert(sizeof(AccelerationArchive) == 32);
+constexpr uint32_t archiveSignature = 0x014d5341;      // ASM, version 1
+constexpr uint32_t archiveWidth = 1024;
+
+struct ArchiveReference {
+    uint64_t address;
+    uint32_t index, reserved;
+};
+
+struct ArchiveRows {
+    AccelerationArchive info;
+    uint64_t archive, structure, side, references;
+    uint32_t known, groups;
+};
+
+// The eight byte counts of MTLGenericBVHBufferSizesSPI, in buffer order.
+struct GenericSizes {
+    uint64_t header, inner, leaves, primitives, geometries, transforms, data, controlPoints;
+};
+
+struct MeasureRows {
+    uint64_t structure, target;
+    uint32_t bytes, groups, sideBytes, instances, version; // version zero selects the traversal stack query
+};
+
 // Words of Metal's descriptors.
 constexpr uint32_t instanceOptions = 12, instanceMask = 13, instanceTableOffset = 14, instanceStructure = 15, indirectInstanceStructure = 16;
 

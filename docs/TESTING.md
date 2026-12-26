@@ -4,7 +4,7 @@
 
 ## The test application
 
-`tests/app` contains 121 graphics tests for iOS, plus benchmarks. The tests check results such as buffer contents, pixels, timestamps
+`tests/app` contains 126 graphics tests for iOS, plus benchmarks. The tests check results such as buffer contents, pixels, timestamps
 and callbacks. Most can also run on a Mac with Apple's driver.
 
 **On a Mac**, build the command line tool and give it the names of tests or groups to run.
@@ -29,9 +29,9 @@ The application runs all tests except benchmarks by default. Pass `metal4.` as a
 
 | Run | Passed | Failed | Unsupported |
 | --- | ---: | ---: | --- |
-| Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 121 | 0 | 0 |
-| Metal 4 only, included in the iOS row above | 17 | 0 | 0 |
-| Metal 4 only, Mac with Apple's driver and `MTL_DEBUG_LAYER=1` | 16 | 0 | 0 |
+| Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 126 | 0 | 0 |
+| Metal 4 only, included in the iOS row above | 22 | 0 | 0 |
+| Metal 4 only, Mac with Apple's driver and `MTL_DEBUG_LAYER=1` | 19 | 0 | 0 |
 
 These are results on specific hardware. They do not establish full Metal 4 conformance.
 
@@ -44,15 +44,24 @@ These are results on specific hardware. They do not establish full Metal 4 confo
 | `metal4.resume` | A pass split across two command buffers in one submission, texture and sampler IDs, render timestamps |
 | `metal4.mesh`, `metal4.tile` | Direct and indirect mesh draws with an object shader, a tile shader between draws |
 | `metal4.ray` | Triangle and instance acceleration structures, compacted size, per-primitive data refit and ray hits |
-| `metal4.compiler` | Static and binary linking, an asynchronous error and pixel readback after pipeline specialisation and colour remapping |
+| `metal4.serialization` | Bundled driver only. Re-export relocated BLAS and TLAS, inspect the tree on the CPU, compare traversal stack and eight size fields, trace rays and refit per-primitive data |
+| `metal4.tools` | Bundled driver only. Program ranges for two dispatches and two draws, batch IDs, tool buffer overrides and original argument restoration |
+| `metal4.fill` | Region fill, two slices, 65,536 pixels including guard regions |
+| `metal4.specialize` | Repeated and asynchronous specialisation, defaults and independent alpha blending |
+| `metal4.compiler` | Static and binary linking, an asynchronous error and pixel readback after pipeline specialisation and colour remapping, visibility counts across a remap |
 | `metal4.counters` | Events, allocator reset, partial invalidation and matching CPU and GPU timestamp resolves |
 | `metal4.sparse` | Nonzero heap offsets, 16 KiB buffer and texture aliases, a tile mapping copied from `(1,0)` to `(0,1)` and zero reads after unmapping |
 | `metal4.views` | Mip swizzle, stable resource IDs, copied views after releasing the source pool and writes through a buffer view |
-| `metal4.archive` | Script and archive export, compute and render hits, strict miss and compiler fallback |
+| `metal4.archive` | Mixed archives, compute and render hits, strict misses, alias conflicts, flush and compiler fallback |
+| `metal4.binary_archive` | Reopen a standalone binary function archive, require a hit and a miss, link and check results on the GPU |
 | `metal4.tensor` | Strided tensors, private reshaping, UInt4 values and auxiliary UE8M0 scale data |
 | `metal4.msltensor` | Reflected arguments, 7×5 Float32 tensor with different row strides, 35 writes and untouched padding |
 | `metal4.ml` | 48 ReLU results across three submissions, reflected bindings, a placement heap, GPU copies, command buffer reuse, ML fences and barriers |
 | `metal4.drawable` | iOS only. A foreground `CAMetalLayer` provides a drawable for BGRA pixel readback and a presentation callback |
+
+The bundled mesh test checks per-primitive data after pipeline specialisation. On the reference Mac that case
+returned zero. There the default test checks specialised solid colour and ordinary direct and indirect draws
+with per-primitive data separately. Run the CLI with `-f metal4.mesh` to exercise the same combination.
 
 The build creates the tiny ReLU fixture locally using Python 3, `coremlc` and `metal-package-builder`. When the package is unavailable, `metal4.ml` reports `UNSUPPORTED`.
 
@@ -76,9 +85,8 @@ lists methods that the framework expects of a driver and that nobody answers. It
 
 With `--list`, the last 15 classes added by `ios_contract.py` cover the command, compiler, archive, tensor,
 ML encoder, texture view pool and counter interfaces tested here. The iOS 27.2.1 check counted 278 class and
-selector pairs. The driver implements 226 directly and inherits 39 from Metal. Another 13 explicitly refuse
-the call. These include acceleration structure serialisation and diagnostics, texture fill, tool dispatch
-buffers and sampled encoders.
+selector pairs. The driver implements 239 directly and inherits 39 from Metal. None of the 278 entries
+is marked as an unconditional refusal by this check.
 
 This inventory includes private protocols. It counts an entry even when it handles only certain inputs.
 It excludes other interfaces, shader language features and numerical limits. Use the GPU tests above for

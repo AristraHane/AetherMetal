@@ -8,6 +8,7 @@
 #import "Arguments.h"
 #import "Buffer.h"
 #import "CommandBuffer.h"
+#import "ProgramCapture.h"
 #import "Counters.h"
 #import "Metal4SPI.h"
 #import "Queue.h"
@@ -40,6 +41,7 @@ NS_ASSUME_NONNULL_BEGIN
 @public
     AdrenoDevice *__unsafe_unretained _device;
     AdrenoCommandBuffer *_Nullable _work;              // from the beginning until it is committed
+    uint32_t _nextBatch;                               // invocation IDs for sampled encoders
     Units _beforeCommands;                             // what a barrier waited for, but not yet for the sake of indirect arguments
 }
 - (void)waitFor:(MTLStages)after before:(MTLStages)before;                  // for the encoder that comes next, or its next command
@@ -50,10 +52,23 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(nullable MTL4CommandQueueDescriptor *)descriptor;
 @end
 
+// Tools may inject buffer bindings without changing the application's argument table.
+struct ToolBuffers {
+    uint32_t active = 0;
+    MTLGPUAddress addresses[31] = {};
+    void set(NSUInteger index, MTLGPUAddress address) {
+        addresses[index] = address;
+        if (address) active |= 1u << index;
+        else active &= ~(1u << index);
+    }
+};
+
 @interface AdrenoComputeEncoder4 : _MTL4ComputeCommandEncoder <MTL4ComputeCommandEncoder>
+@property(nonatomic, strong, nullable) AdrenoProgramCapture *programCapture;
 - (nullable instancetype)initWithCommandBuffer:(AdrenoCommandBuffer4 *)commandBuffer;
 @end
 @interface AdrenoRenderEncoder4 : _MTL4RenderCommandEncoder <MTL4RenderCommandEncoder>
+@property(nonatomic, strong, nullable) AdrenoProgramCapture *programCapture;
 - (nullable instancetype)initWithCommandBuffer:(AdrenoCommandBuffer4 *)commandBuffer
                                     descriptor:(MTL4RenderPassDescriptor *)descriptor
                                        options:(MTL4RenderEncoderOptions)options;

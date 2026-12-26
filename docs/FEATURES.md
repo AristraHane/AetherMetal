@@ -60,18 +60,25 @@ This feature is available independently of the [Apple GPU family](https://develo
 - Argument tables with up to 31 buffers, 128 textures and 16 samplers. Compute and render encoders support copies, indirect dispatches
   and draws, depth testing, suspended and resumed passes, mesh and tile shaders, and building acceleration structures.
 - Synchronous and asynchronous compilation, function constants, static and binary linking. Render pipeline specialisation covers
-  colour formats, blending and write masks. The driver leaves the flags for general pipeline state object (PSO) specialisation
-  and late-bound render targets off.
+  colour formats, independent blending and write masks. Pipeline state object specialisation and late-bound
+  render targets are enabled. Visibility counts survive changes to the colour attachment mapping.
 - Texture view pools support swizzled mips, buffer views and copying entries. Compute dispatch can take a thread count
   from a GPU buffer, including a final partial threadgroup.
 - Pipeline data sets record scripts and binaries. Archive lookups for compute and render pipelines can require a cache hit.
-  Compiler lookup lists can fall back to compilation on a miss.
+  Compiler lookup lists can fall back to compilation on a miss. Standalone library functions use a versioned
+  archive containing linkable binaries. The final Adreno code is generated when linking a pipeline. Strict
+  lookups match the library bytes, function, alias and options. Specialised and stitched binary archives are unverified.
 - Tensor resources support explicit strides, GPU copies, reshaping and CPU transfers. The global MSL tensor path uses
   a GPU descriptor for each tensor's plane addresses, dimensions and strides. See the tests for the covered types.
 - The system compiler specialises a packaged network. The driver supplies tensor bindings, command ordering, barriers
   and fences. A three-dispatch ReLU test checks data before and after inference and reuses the command buffer.
   Coverage of other operators, shapes and multi-model workloads is unknown.
-- Timestamp heaps with CPU and GPU resolves. Other counter types and sampling individual command batches are unavailable.
+- Timestamp heaps with CPU and GPU resolves. Sampled encoders return program address tables for the primary
+  Adreno binaries. Hardware performance counters and collection of program counter samples remain unavailable.
+- Private ray tracing commands store and restore primitive and instance structures on the GPU. The versioned
+  archive is driver-specific. Use the reported allocation size, the same ordered list of BLAS references on
+  export and import, and valid archives from this driver. Geometry payloads and instance pointers are relocated.
+  Traversal stack and size queries operate on live nodes. The generic debugger tree dump remains unavailable.
 
 Placement sparse buffers and textures need kernel support for sparse bindings. Check `supportsPlacementSparse` and query the tile size
 for the format and page size (16, 64 or 256 KiB). Private placement heaps for these resources share a fixed pool per device.
@@ -79,8 +86,7 @@ If a heap is created first, the pool holds the larger of 16 MiB and the heap siz
 the pool at 16 MiB. Later heaps must fit in the remaining space. The queue can update or copy mappings. Copies keep the source
 mapped and the two resources share writes.
 
-Remaining limits include standalone binary function archives, inline tensors, sub-byte transfers starting inside a byte,
-conditional execution and acceleration structure serialisation. A colour attachment remap cannot split an active visibility query.
+Remaining limits include inline tensors, transfers starting inside a byte and conditional execution.
 
 ## Limits
 
@@ -88,9 +94,9 @@ These are refused or missing today:
 
 - **Lossy texture compression** (Apple8). Later family identifiers remain disabled.
 - **64-bit atomics on textures.**
-- **Ray tracing**: no curves, motion or instances of instances, no serialising of acceleration structures, and no writing of geometry back.
+- **Ray tracing**: no curves, motion, nested instances or geometry readback.
 - **Mesh shaders** need a separate hardware pass to see earlier vertex or fragment writes. An explicit Metal 4 barrier between
-  those stages splits the pass, which is unavailable during a visibility query. For GPU-determined mesh counts, the initial
+  those stages splits the pass and continues any active visibility query. For GPU-determined mesh counts, the initial
   memory estimate is 64 MiB. Mesh draws in indirect command buffers are refused.
 - **Tile shaders**: a dispatch ends the hardware's render pass and starts another, so they cost more than on Apple's GPUs. Not with
   several samples, and not with the eighth colour attachment.

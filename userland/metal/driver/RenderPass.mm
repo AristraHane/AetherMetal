@@ -524,17 +524,22 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
     }
 
     size_t count = 0;
-    for (PassPart *part : parts) count += part->queries.size();
+    bool combine = _accumulateVisibility;
+    for (PassPart *part : parts) {
+        count += part->queries.size();
+        // Only the first query of a part can continue one split by the driver.
+        if (!part->queries.empty() && part->queries.front().continuation) combine = true;
+    }
     AdrenoBuffer *results = _visibility;
     if (count) {
-        if (_accumulateVisibility) {
+        if (combine) {
             if (!adreno::canConvert(commandBuffer->_device->_gpu)) return [commandBuffer failWithoutMemoryFor:@"visibility pipeline"];
             results = [[AdrenoBuffer alloc] initWithDevice:commandBuffer->_device length:count * 16 options:MTLResourceStorageModeShared];
             if (!results) return [commandBuffer failWithoutMemoryFor:@"visibility results"];
             commandBuffer->_upkeep.retain(results);
         }
         hazards.beginScope();
-        if (_accumulateVisibility) hazards.access(_visibility->_memory, bit(UnitCompute), bit(UnitCompute));
+        if (combine) hazards.access(_visibility->_memory, bit(UnitCompute), bit(UnitCompute));
         else hazards.access(_visibility->_memory, 0, bit(UnitTransfer));
         ::record(commands, hazards.take());
         commandBuffer->_upkeep.retain(_visibility);
@@ -547,13 +552,16 @@ void RenderPass::record(AdrenoCommandBuffer *commandBuffer, std::span<PassPart *
             VkDeviceSize dst = query.offset;
             if (dst % 8 || dst > _visibility.length || _visibility.length - dst < 8)
                 return [commandBuffer fail:@"visibility result outside its buffer"];
-            if (_accumulateVisibility) {
+            if (combine) {
                 if (offsets.contains(dst)) {
                     batches.push_back(index);
                     offsets.clear();
                 }
                 offsets.insert(dst);
-                static_cast<uint64_t *>(results.contents)[2 * index] = _visibility->_address + dst;
+                // Result addresses are 8-byte aligned. Tag fresh counters to
+                // keep reset semantics for subsequent independent queries.
+                const bool reset = !_accumulateVisibility && !query.continuation;
+                static_cast<uint64_t *>(results.contents)[2 * index] = (_visibility->_address + dst) | uint64_t(reset);
                 dst = 16 * index++ + 8;
             }
             vkCmdCopyQueryPoolResults(commands, query.pool, query.index, 1, results->_buffer, dst, sizeof(uint64_t),

@@ -14,3 +14,4 @@ static void put(Quad m, float2 at, float4 color) { for (uint i = 0; i < 4; i++) 
 [[mesh]] void ms_alone(Quad m, uint g [[threadgroup_position_in_grid]]) { put(m, float2((g & 3) * .5f - 1, (g >> 2) * .5f - 1), paint(g)); }
 struct In { V v; P p; };
 fragment float4 fs_mesh(In in [[stage_in]]) { return in.p.color; }
+fragment float4 fs_mesh_solid() { return float4(.25f, .75f, .5f, 1); }

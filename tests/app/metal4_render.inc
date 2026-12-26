@@ -88,6 +88,24 @@ T(m4_mesh) {
     pd.fragmentFunctionDescriptor = fn4(@"mesh", @"fs_mesh");
     pd.colorAttachments[0].pixelFormat = RGBA8;
     id<MTLRenderPipelineState> pipeline = render4(&t, pd);
+    // The Apple reference driver on this Mac loses the primitive payload on
+    // specialization. Keep that regression check on the bundled driver. The
+    // portable case tests a deferred output format with a solid fragment.
+    BOOL primitive = gTry || gForce;
+    pd = [pd copy];
+    pd.fragmentFunctionDescriptor = fn4(@"mesh", primitive ? @"fs_mesh" : @"fs_mesh_solid");
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatUnspecialized;
+    pd.colorAttachments[0].writeMask = MTLColorWriteMaskUnspecialized;
+    pd.colorAttachments[0].blendingState = MTL4BlendStateUnspecialized;
+    id<MTLRenderPipelineState> base = render4(&t, pd);
+    MTL4MeshRenderPipelineDescriptor *values = (id)[base newRenderPipelineDescriptorForSpecialization];
+    NEED([values isKindOfClass:MTL4MeshRenderPipelineDescriptor.class], @"mesh specialization descriptor");
+    values.colorAttachments[0].pixelFormat = RGBA8;
+    values.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    values.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> specialized = [t.compiler newRenderPipelineStateBySpecializationWithDescriptor:values pipeline:base error:&error];
+    NEED(specialized, @"mesh specialization: %@", error);
     id<MTLTexture> color = priv(RGBA8, 64);
     uint32_t args[] = { 0, 0, 0, 0, 1, 1, 1 };
     id<MTLBuffer> indirect = gt_buf(args, sizeof args);
@@ -95,9 +113,13 @@ T(m4_mesh) {
     id<MTL4RenderCommandEncoder> e = [t.buffer renderCommandEncoderWithDescriptor:pass4(color)];
     [e setRenderPipelineState:pipeline];
     MTLSize one = MTLSizeMake(1, 1, 1), object = MTLSizeMake(16, 1, 1);
-    [e setScissorRect:(MTLScissorRect){0, 0, 32, 64}];
+    [e setScissorRect:(MTLScissorRect){0, 0, 16, 64}];
+    [e drawMeshThreadgroups:one threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:one];
+    [e setRenderPipelineState:specialized];
+    [e setScissorRect:(MTLScissorRect){16, 0, 16, 64}];
     [e drawMeshThreadgroups:one threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:one];
     [e setScissorRect:(MTLScissorRect){32, 0, 32, 64}];
+    [e setRenderPipelineState:pipeline];
     [e drawMeshThreadgroupsWithIndirectBuffer:indirect.gpuAddress + 16 threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:one];
     [e endEncoding];
     [t.buffer endCommandBuffer];
@@ -106,9 +128,11 @@ T(m4_mesh) {
     for (int y = 0; y < 64; y += 4) for (int x = 0; x < 64; x += 4) {
         int row = 63 - y;
         BOOL filled = x % 16 < 8 && row % 16 < 8;
-        gt_px(pixels, 64, x + 2, y + 2, filled ? (float[]){x / 16 / 3.f, row / 16 / 3.f, .5f, 1} : (float[]){0,0,0,1}, 1, @"mesh");
+        const float paint[] = {x / 16 / 3.f, row / 16 / 3.f, .5f, 1}, solid[] = {.25f, .75f, .5f, 1};
+        const float *expected = !primitive && x >= 16 && x < 32 ? solid : paint;
+        gt_px(pixels, 64, x + 2, y + 2, filled ? expected : (float[]){0,0,0,1}, 1, @"mesh");
     }
-    SAY(@"object shader, direct and indirect mesh draws");
+    SAY(@"object shader, direct and indirect mesh draws, %@ specialization", primitive ? @"per-primitive" : @"solid");
     return GT_PASS;
 }
 

@@ -10,7 +10,6 @@ REFUSED(drawIndexedPatches:(NSUInteger)controlPoints patchIndexBuffer:(id<MTLBuf
             indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)indirectOffset)
 
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
-REFUSED(setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages)
 
 // Tables of functions and ray tracing in those.
 #define STAGE(NAME)                                                                                                                   \

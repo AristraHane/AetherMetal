@@ -292,3 +292,49 @@ T(m4_drawable) {
     return GT_PASS;
 }
 #endif
+
+// The byte-pattern fill is a system extension, separate from Metal's public
+// buffer fill. Save the pattern at encode time and leave neighbouring texels alone.
+@protocol GTTextureFill
+- (void)fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length;
+@end
+
+T(m4_fill) {
+    Test4 t = start4();
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:RGBA8 width:512 height:256 mipmapped:YES];
+    d.textureType = MTLTextureType2DArray;
+    d.arrayLength = 2;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [gDev newTextureWithDescriptor:d];
+    NEED(tex, @"no array texture");
+    id<MTLBuffer> out = gt_buf(NULL, 2*256*128*4);
+    begin4(&t, @[tex, out]);
+    id<MTL4ComputeCommandEncoder, GTTextureFill> e = (id)[t.buffer computeCommandEncoder];
+    if (![e respondsToSelector:@selector(fillTexture:level:slice:region:bytes:length:)]) {
+        [e endEncoding];
+        [t.buffer endCommandBuffer];
+        gt_skip(@"no system texture fill");
+    }
+    uint32_t initial = 0x33445566, paint = 0xc9e7249b;
+    for (int i = 0; i < 2; i++)
+        [e fillTexture:tex level:1 slice:i region:MTLRegionMake2D(0,0,256,128) bytes:&initial length:sizeof initial];
+    [e barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [e fillTexture:tex level:1 slice:1 region:MTLRegionMake2D(3,4,249,113) bytes:&paint length:sizeof paint];
+    paint = initial = 0;
+    [e barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    for (int i = 0; i < 2; i++)
+        [e copyFromTexture:tex sourceSlice:i sourceLevel:1 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(256,128,1)
+                  toBuffer:out destinationOffset:i*256*128*4 destinationBytesPerRow:1024 destinationBytesPerImage:256*128*4];
+    [e endEncoding];
+    [t.buffer endCommandBuffer];
+    run4(t.queue, t.buffer);
+    const uint32_t *q = out.contents;
+    for (int i = 0; i < 2; i++) for (int y = 0; y < 128; y++) for (int x = 0; x < 256; x++) {
+        uint32_t want = i && x >= 3 && x < 252 && y >= 4 && y < 117 ? 0xc9e7249b : 0x33445566;
+        uint32_t got = q[(i*128+y)*256+x];
+        NEED(got == want, @"fill slice %d pixel %d,%d got %08x expected %08x",i,x,y,got,want);
+    }
+    SAY(@"byte pattern, level 1, two slices, partial rectangle, 65536 texels");
+    return GT_PASS;
+}

@@ -23,6 +23,8 @@
     id<MTLComputePipelineState> _pipeline;
     AdrenoArgumentTable *_table;
     uint64_t _version;
+    ToolBuffers _tools;
+    bool _toolsChanged;
     NSUInteger _threadgroupBytes[31], _width, _height;
 }
 
@@ -59,14 +61,15 @@
 }
 - (id)endEncodingAndRetrieveProgramAddressTable {
     [self endEncoding];
-    return nil;
+    return [_programCapture table];
 }
 
 // ---- order
 
 // Capture tools can query batch IDs even when this queue cannot sample individual command batches.
-- (uint32_t)commandBatchIdOffset { return 0; }
+- (uint32_t)commandBatchIdOffset { return _programCapture.offset; }
 - (BOOL)commandBatchIdRangeMin:(uint32_t *)first max:(uint32_t *)last {
+    if (_programCapture) return [_programCapture batchRangeMin:first max:last];
     if (first) *first = 0;
     if (last) *last = 0;
     return NO;
@@ -118,7 +121,12 @@
     if (_table == table) return;
     _table = (AdrenoArgumentTable *)table;
     _version = 0;
-    if (!table && _compute) [_compute takeArguments:{}];
+    if (!table) _toolsChanged = true;
+}
+- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index {
+    if (index >= 31 || buffer >= _everywhere->_length) return [self refuse:_cmd];
+    _tools.set(index, buffer);
+    _toolsChanged = true;
 }
 - (id<MTL4ArgumentTable>)currentArgumentTable { return _table; }
 
@@ -132,11 +140,20 @@
             if (_threadgroupBytes[i]) [_compute setThreadgroupMemoryLength:_threadgroupBytes[i] atIndex:i];
         if (_width || _height) [_compute setImageblockWidth:_width height:_height];
         _version = 0;
+        _toolsChanged |= _tools.active != 0;
+    }
+    if (_programCapture) {
+        _compute.programCapture = _programCapture;
+        [_programCapture beginInvocation];
+        _owner->_nextBatch++;
     }
     // A table can change between dispatches without another setArgumentTable:.
-    if (_table && _table->_version != _version) {
-        [_compute takeArguments:_table->_bindings];
-        _version = _table->_version;
+    if (_toolsChanged || (_table && _table->_version != _version)) {
+        if (_table) [_compute takeArguments:_table->_bindings];
+        else [_compute takeArguments:{}];
+        _version = _table ? _table->_version : 0;
+        forEachBit(_tools.active, [&](unsigned i) { [_compute setToolsDispatchBufferSPI:_tools.addresses[i] atIndex:i]; });
+        _toolsChanged = false;
     }
     return _compute;
 }
@@ -177,6 +194,10 @@
         _blit = (AdrenoBlitEncoder *)[_owner->_work blitCommandEncoder];
     }
     return _blit;
+}
+- (void)fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length {
+    [[self blits] fillTexture:texture level:level slice:slice region:region bytes:bytes length:length];
 }
 - (void)copyFromTensor:(id<MTLTensor>)source sourceOrigin:(MTLTensorExtents *)from sourceDimensions:(MTLTensorExtents *)size
               toTensor:(id<MTLTensor>)target destinationOrigin:(MTLTensorExtents *)to destinationDimensions:(MTLTensorExtents *)extent {
@@ -299,22 +320,46 @@
     [[self builds] copyAndCompactAccelerationStructure:source toAccelerationStructure:target];
 }
 
+- (void)serializePrimitiveAccelerationStructure:(id)structure toBuffer:(MTL4BufferRange)buffer {
+    [[self builds] archive:structure references:nil buffer:_everywhere
+                   offset:buffer.bufferAddress length:buffer.length reading:false];
+}
+- (void)serializeInstanceAccelerationStructure:(id)structure referencedAccelerationStructures:(NSArray *)references toBuffer:(MTL4BufferRange)buffer {
+    [[self builds] archive:structure references:references ?: @[] buffer:_everywhere
+                   offset:buffer.bufferAddress length:buffer.length reading:false];
+}
+- (void)deserializePrimitiveAccelerationStructure:(id)structure fromBuffer:(MTL4BufferRange)buffer {
+    [[self builds] archive:structure references:nil buffer:_everywhere
+                   offset:buffer.bufferAddress length:buffer.length reading:true];
+}
+- (void)deserializeInstanceAccelerationStructure:(id)structure referencedAccelerationStructures:(NSArray *)references fromBuffer:(MTL4BufferRange)buffer {
+    [[self builds] archive:structure references:references ?: @[] buffer:_everywhere
+                   offset:buffer.bufferAddress length:buffer.length reading:true];
+}
+- (void)writeSerializedAccelerationStructureSize:(id)structure toBuffer:(MTL4BufferRange)buffer {
+    [[self builds] archiveInfo:structure buffer:_everywhere offset:buffer.bufferAddress length:buffer.length sizeOnly:true];
+}
+- (void)writeDeserializedAccelerationStructureSize:(MTL4BufferRange)source toBuffer:(MTL4BufferRange)buffer {
+    [[self builds] restoredSize:_everywhere offset:source.bufferAddress length:source.length
+                     toBuffer:_everywhere offset:buffer.bufferAddress length:buffer.length];
+}
+- (void)writeAccelerationStructureSerializationData:(id)structure toBuffer:(MTL4BufferRange)buffer {
+    [[self builds] archiveInfo:structure buffer:_everywhere offset:buffer.bufferAddress length:buffer.length sizeOnly:false];
+}
+
+- (void)writeAccelerationStructureTraversalDepth:(id)structure toBuffer:(MTL4BufferRange)buffer {
+    [[self builds] measure:structure buffer:_everywhere offset:buffer.bufferAddress length:buffer.length version:0];
+}
+- (void)writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure toBuffer:(MTL4BufferRange)buffer {
+    [[self builds] measure:structure buffer:_everywhere offset:buffer.bufferAddress length:buffer.length version:5];
+}
+- (BOOL)writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure into:(id)destination {
+    return [[self builds] writeGenericBVHStructureSizesOfAccelerationStructure:structure into:destination];
+}
+
 // ---- commands the underlying encoders cannot run
 
-REFUSED(setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index)
-REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
-              bytes:(const void *)bytes length:(NSUInteger)length)
-REFUSED(writeAccelerationStructureTraversalDepth:(id)structure toBuffer:(MTL4BufferRange)buffer)
-REFUSED(writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure toBuffer:(MTL4BufferRange)buffer)
 - (BOOL)writeGenericBVHStructureOfAccelerationStructure:(id)structure into:(id)destination { return NO; }
-- (BOOL)writeGenericBVHStructureSizesOfAccelerationStructure:(id)structure into:(id)destination { return NO; }
-REFUSED(serializePrimitiveAccelerationStructure:(id)structure toBuffer:(MTL4BufferRange)buffer)
-REFUSED(serializeInstanceAccelerationStructure:(id)structure referencedAccelerationStructures:(NSArray *)references toBuffer:(MTL4BufferRange)buffer)
-REFUSED(deserializePrimitiveAccelerationStructure:(id)structure fromBuffer:(MTL4BufferRange)buffer)
-REFUSED(deserializeInstanceAccelerationStructure:(id)structure referencedAccelerationStructures:(NSArray *)references fromBuffer:(MTL4BufferRange)buffer)
-REFUSED(writeSerializedAccelerationStructureSize:(id)structure toBuffer:(MTL4BufferRange)buffer)
-REFUSED(writeDeserializedAccelerationStructureSize:(MTL4BufferRange)source toBuffer:(MTL4BufferRange)buffer)
-REFUSED(writeAccelerationStructureSerializationData:(id)structure toBuffer:(MTL4BufferRange)buffer)
 REFUSED(encodeStartIf:(MTLGPUAddress)address comparison:(NSUInteger)comparison referenceValue:(uint32_t)value)
 REFUSED(encodeStartIf:(id<MTLBuffer>)buffer offset:(NSUInteger)offset comparison:(NSUInteger)comparison referenceValue:(uint32_t)value)
 REFUSED(encodeStartElse)

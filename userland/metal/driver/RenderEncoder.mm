@@ -88,7 +88,7 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
 
     VkQueryPool _queries;
     uint32_t _queriesUsed;
-    bool _counting;
+    MTLVisibilityResultMode _queryMode;
 }
 
 // ---- beginning and ending
@@ -183,6 +183,16 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
 }
 
 - (void)refuse:(SEL)method { [_owner fail:NSStringFromSelector(method)]; }
+- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
+    AdrenoBuffer *all = _device->_everywhere;
+    if (index >= 31 || !all || buffer >= all->_length) return [self refuse:_cmd];
+    auto *address = buffer ? all : nil;
+    if (stages & MTLRenderStageVertex) _vertex.setBuffer(address, buffer, index);
+    if (stages & MTLRenderStageFragment) _fragment.setBuffer(address, buffer, index);
+    if (stages & MTLRenderStageTile) _tile.setBuffer(address, buffer, index);
+    if (stages & MTLRenderStageObject) _object.setBuffer(address, buffer, index);
+    if (stages & MTLRenderStageMesh) _mesh.setBuffer(address, buffer, index);
+}
 - (void)takeArguments:(const StageArguments &)table atStages:(MTLRenderStages)stages {
     if (stages & MTLRenderStageVertex) _vertex.takeBindings(table, *_upkeep);
     if (stages & MTLRenderStageFragment) _fragment.takeBindings(table, *_upkeep);
@@ -281,10 +291,6 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
         }
     }
     if (next == _pass->colorMap()) return true;
-    if (_counting) {
-        [_owner fail:@"a color attachment mapping change inside a visibility query"];
-        return false;
-    }
     [self splitPass:^{ self->_pass->remapColors(next); }];
     return !_owner->_failure;
 }
@@ -634,10 +640,14 @@ STAGE(Fragment, _fragment)
 // Binds PIPELINE and the arguments of its fragment function.
 - (bool)bind:(AdrenoRenderPipeline *)pipeline __attribute__((objc_direct)) {
     if (_mappingEnabled && ![self mapOutputsFor:_pipeline]) return false;
-    if (!_pipelineChanged && pipeline == _fitted && !_fragment.changed()) return true;
+    if (!_pipelineChanged && pipeline == _fitted && !_fragment.changed()) {
+        [_programCapture recordPipeline:_bound computeType:nil];
+        return true;
+    }
     // The fragment function is compiled for the textures that hold codes.
     AdrenoRenderPipeline *fitting = [pipeline pipelineForCodedTextures:_fragment.coded(pipeline->_fragment.arguments) in:_owner];
     if (!fitting) return false;
+    [_programCapture recordPipeline:fitting->_pipeline computeType:nil];
     _fitted = pipeline;
     if (fitting->_pipeline != _bound) {
         vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
@@ -969,6 +979,10 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     if (!indirect && (std::max({threadgroups.width, threadgroups.height, threadgroups.depth, row}) > UINT32_MAX || count > UINT32_MAX))
         return [_owner fail:@"a mesh draw of too many threadgroups"];
 
+    if (_programCapture) {
+        if (fitting->_object.pipeline) [_programCapture recordPipeline:fitting->_object.pipeline computeType:@"object"];
+        [_programCapture recordPipeline:fitting->_mesh.pipeline computeType:@"mesh"];
+    }
     const bool launches = fitting->_object.pipeline;
     const shader::MeshShape &shape = fitting->_shape;
     const Slice place = _upkeep->allocate(sizeof(shader::MeshDraw));
@@ -1192,6 +1206,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     };
     const shader::Grid grid = {.threads = {dispatch.threadgroups[0] * size[0], dispatch.threadgroups[1] * size[1], size[2]}};
     const uint64_t address = _tile.write(*_upkeep, stage, &grid, declared, nullptr, 0, &block);
+    [_programCapture recordPipeline:pipeline->_pipeline computeType:@"tile"];
     vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->_pipeline);
     vkCmdPushConstants(commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute), sizeof address,
                        &address);
@@ -1202,7 +1217,6 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
 - (void)dispatchTileThreads:(MTLSize)threads region:(MTLRegion)region layer:(NSUInteger)layer __attribute__((objc_direct)) {
     if (!_tilePipeline) return [_owner fail:@"a tile dispatch without a tile pipeline"];
     if (!_ownPass) return [_owner fail:@"a tile dispatch in a parallel encoder"];
-    if (_counting) return [_owner fail:@"a tile dispatch while samples are counted"];
     if (_mappingEnabled && ![self mapOutputsFor:nil]) return;
     AdrenoTilePipeline *fitting = [_tilePipeline pipelineForCodedTextures:_tile.coded(_tilePipeline->_tile.arguments) in:_owner];
     fitting = [fitting pipelineForThreadgroup:threads in:_owner];
@@ -1216,11 +1230,15 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
 // so the draws that produce their inputs have to finish in a separate part, just as they do before a tile function.
 - (void)splitForBarrier {
     if (!_part->draws) return;
-    if (_counting) return [_owner fail:@"a barrier that splits a visibility query"];
     [self splitPass:nil];
 }
 
 - (void)splitPass:(void(NS_NOESCAPE ^)(void))between __attribute__((objc_direct)) {
+    // Vulkan queries must end in the same secondary command buffer that began
+    // them. Resume the Metal query at the same offset in the next part.
+    const auto mode = _queryMode;
+    const VkDeviceSize offset = mode != MTLVisibilityResultModeDisabled ? _part->queries.back().offset : 0;
+    [self endQuery];
     if (vkEndCommandBuffer(_commands) != VK_SUCCESS) [_owner failWithoutMemoryFor:@"commands"];
     auto updates = std::exchange(_part->updates, {});  // which are for after the whole pass
     if (!_owner->_failure) _pass->split(_owner, _part);
@@ -1240,6 +1258,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     _vertex.rewrite();
     _fragment.rewrite();
     [self restoreState];
+    if (!_owner->_failure && mode != MTLVisibilityResultModeDisabled) [self beginQuery:mode offset:offset continuation:YES];
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threads {
     [self dispatchTileThreads:threads region:MTLRegionMake2D(0, 0, _pass->width(), _pass->height()) layer:0];
@@ -1338,8 +1357,8 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
 // ---- counting visible samples
 
 - (void)endQuery {
-    if (_counting) vkCmdEndQuery(_commands, _queries, _queriesUsed - 1);
-    _counting = false;
+    if (_queryMode != MTLVisibilityResultModeDisabled) vkCmdEndQuery(_commands, _queries, _queriesUsed - 1);
+    _queryMode = MTLVisibilityResultModeDisabled;
 }
 
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
@@ -1347,6 +1366,10 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     if (mode == MTLVisibilityResultModeDisabled) return;
     if (!_pass->hasVisibilityBuffer()) return [_owner fail:@"setVisibilityResultMode: without a visibility result buffer"];
     if (_mappingEnabled && _pipeline && ![self mapOutputsFor:_pipeline]) return;
+    [self beginQuery:mode offset:offset continuation:NO];
+}
+
+- (void)beginQuery:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset continuation:(BOOL)continuation __attribute__((objc_direct)) {
     if (!_queries || _queriesUsed == queriesPerPool) {
         const VkQueryPoolCreateInfo info = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -1357,9 +1380,9 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
         _upkeep->retain(_queries);
         _queriesUsed = 0;
     }
-    _part->queries.push_back({_queries, _queriesUsed, offset});
+    _part->queries.push_back({_queries, _queriesUsed, offset, bool(continuation)});
     vkCmdBeginQuery(_commands, _queries, _queriesUsed++, mode == MTLVisibilityResultModeCounting ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-    _counting = true;
+    _queryMode = mode;
 }
 
 #include "RenderRefused.inc"

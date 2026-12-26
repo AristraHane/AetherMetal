@@ -78,10 +78,8 @@ UNANSWERED = {
     'AdrenoAccelerationEncoder': """
         deserializeInstanceAccelerationStructure:primitiveAccelerationStructures:fromBuffer:serializedBufferOffset:withDescriptor:
         deserializePrimitiveAccelerationStructure:fromBuffer:serializedBufferOffset:withDescriptor:
-        writeAccelerationStructureSerializationData:toBuffer:offset: writeAccelerationStructureTraversalDepth:toBuffer:offset:
         writeGenericBVHStructureOfAccelerationStructure:headerBuffer:headerBufferOffset:innerNodeBuffer:innerNodeBufferOffset:leafNodeBuffer:leafNodeBufferOffset:primitiveBuffer:primitiveBufferOffset:geometryBuffer:geometryOffset:instanceTransformBuffer:instanceTransformOffset:
-        writeGenericBVHStructureOfAccelerationStructure:into: writeGenericBVHStructureSizesOfAccelerationStructure:into:
-        writeGenericBVHStructureSizesOfAccelerationStructure:toBuffer:sizesBufferOffset:""",
+        writeGenericBVHStructureOfAccelerationStructure:into:""",
     'AdrenoAccelerationStructure': 'descriptor setDescriptor:',
     'AdrenoIntersectionFunctionTable': 'globalBuffer globalBufferOffset resourceIndex setGlobalBuffer: setGlobalBufferOffset:',
     'AdrenoVisibleFunctionTable': 'globalBuffer globalBufferOffset resourceIndex setGlobalBuffer: setGlobalBufferOffset:',

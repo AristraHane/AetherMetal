@@ -94,6 +94,13 @@ void releaseSlot(Device *, uint32_t slot);
 
 // ---- shaders
 
+// Address ranges of the primary programs in a bound pipeline, for a Metal tools capture.
+struct Program {
+    uint64_t address, bytes;
+    VkShaderStageFlagBits stage;
+};
+unsigned programs(VkPipeline, std::span<Program>);
+
 struct ShaderCode;
 ShaderCode *loadShader(Device *, std::span<const uint8_t> code);        // one hardware stage of a CompiledStage
 void freeShader(Device *, ShaderCode *);
@@ -122,7 +129,7 @@ void dispatch(VkCommandBuffer, const Dispatch &);
 // Of InstanceRows: Instances writes what a build reads, UserIDs adds to the structure what the build left out. WIDTH is the number there
 // are at most. Matrix writes one matrix of three rows of 4 from one of Metal's.
 // Times turns WIDTH timestamps into nanoseconds, given TimeRows. Samples resolves depth and stencil, given SampleRows.
-enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples, Visibility, Count };
+enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples, Visibility, Serialize, Deserialize, Measure, Count };
 bool canConvert(Device *);                             // before convert; false when there is no memory for its pipelines
 void convert(Device *, VkCommandBuffer, Conversion, uint64_t rows, uint32_t width, uint32_t height);
 

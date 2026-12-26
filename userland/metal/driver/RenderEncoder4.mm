@@ -66,6 +66,8 @@ struct Binding {
     AdrenoRenderEncoder *_encoder;
     AdrenoBuffer *__unsafe_unretained _everywhere;
     Binding _bindings[std::bit_width(NSUInteger(allStages))];
+    ToolBuffers _tools[std::bit_width(NSUInteger(allStages))];
+    MTLRenderStages _toolsChanged;
     MTLStages _after, _before;
     bool _suspending, _drawn;
     std::vector<std::pair<id<MTL4CounterHeap>, NSUInteger>> _timestamps;
@@ -101,7 +103,7 @@ struct Binding {
 - (NSInteger)getType { return 0; }
 - (id)endEncodingAndRetrieveProgramAddressTable {
     [self endEncoding];
-    return nil;
+    return [_programCapture table];
 }
 - (void)insertDebugSignpost:(NSString *)string { [_encoder insertDebugSignpost:string]; }
 - (void)pushDebugGroup:(NSString *)string { [_encoder pushDebugGroup:string]; }
@@ -109,9 +111,9 @@ struct Binding {
 
 // ---- synchronization
 
-// Capture tools can query batch IDs even when this queue cannot sample individual command batches.
-- (uint32_t)commandBatchIdOffset { return 0; }
+- (uint32_t)commandBatchIdOffset { return _programCapture.offset; }
 - (BOOL)commandBatchIdRangeMin:(uint32_t *)first max:(uint32_t *)last {
+    if (_programCapture) return [_programCapture batchRangeMin:first max:last];
     if (first) *first = 0;
     if (last) *last = 0;
     return NO;
@@ -203,7 +205,11 @@ struct Binding {
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { [_encoder setVertexAmplificationMode:mode value:value]; }
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { [_encoder setCommandDataCorruptModeSPI:mode]; }
 - (BOOL)isMemorylessRender { return [_encoder isMemorylessRender]; }
-- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages { [_encoder refuse:_cmd]; }
+- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
+    if (index >= 31 || buffer >= _everywhere->_length || (stages & ~allStages)) return [_encoder refuse:_cmd];
+    forEachBit(NSUInteger(stages), [&](unsigned i) { _tools[i].set(index, buffer); });
+    _toolsChanged |= stages;
+}
 
 // ---- arguments
 
@@ -211,20 +217,28 @@ struct Binding {
     forEachBit(NSUInteger(stages & allStages), [&](unsigned i) {
         if (_bindings[i].table != table) _bindings[i] = {(AdrenoArgumentTable *)table, 0};
     });
-    if (!table) {
-        static const StageArguments empty;
-        [_encoder takeArguments:empty atStages:stages];
-    }
+    if (!table) _toolsChanged |= stages;
 }
 
 // A client can edit a bound table, including one bound to more than one stage, up to the draw that uses it.
 - (void)prepare:(MTLRenderStages)stages __attribute__((objc_direct)) {
     _drawn = true;
+    if (_programCapture) {
+        _encoder.programCapture = _programCapture;
+        [_programCapture beginInvocation];
+        _owner->_nextBatch++;
+    }
     forEachBit(NSUInteger(stages), [&](unsigned i) {
         Binding &bound = _bindings[i];
-        if (bound.table && bound.version != bound.table->_version) {
-            [_encoder takeArguments:bound.table->_bindings atStages:MTLRenderStages(1u << i)];
-            bound.version = bound.table->_version;
+        const auto stage = MTLRenderStages(1u << i);
+        if ((_toolsChanged & stage) || (bound.table && bound.version != bound.table->_version)) {
+            if (bound.table) [_encoder takeArguments:bound.table->_bindings atStages:stage];
+            else [_encoder takeArguments:{} atStages:stage];
+            bound.version = bound.table ? bound.table->_version : 0;
+            forEachBit(_tools[i].active, [&](unsigned slot) {
+                [_encoder setToolsDispatchBufferSPI:_tools[i].addresses[slot] atIndex:slot stages:stage];
+            });
+            _toolsChanged &= ~stage;
         }
     });
 }

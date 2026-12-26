@@ -20,6 +20,13 @@
 @end
 
 @implementation AdrenoBinaryFunction
+- (instancetype)initWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor source:(id<MTLFunction>)source {
+    if (!(self = [super initWithFunctionDescriptor:descriptor])) return nil;
+    _function = source;
+    _binaryName = [descriptor.name ?: source.name copy];
+    _pipelineIndependent = (descriptor.options & MTL4BinaryFunctionOptionPipelineIndependent) != 0;
+    return self;
+}
 - (NSString *)name { return _binaryName; }
 - (MTLFunctionType)functionType { return _function.functionType; }
 - (NSUInteger)hash { return _function.hash; }
@@ -67,7 +74,7 @@ Functions *resolveAll(id<MTLDevice> device, NSArray<MTL4FunctionDescriptor *> *d
     return functions;
 }
 
-id<MTLFunction> resolve(id<MTLDevice> device, MTL4FunctionDescriptor *descriptor, NSError **error) {
+id<MTLLibrary> resolveLibrary(id<MTLDevice> device, MTL4FunctionDescriptor *descriptor, MTLFunctionDescriptor *function, NSError **error) {
     MTL4SpecializedFunctionDescriptor *specialization = nil;
     if ([descriptor isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
         specialization = (MTL4SpecializedFunctionDescriptor *)descriptor;
@@ -93,14 +100,19 @@ id<MTLFunction> resolve(id<MTLDevice> device, MTL4FunctionDescriptor *descriptor
     } else return invalid(error, @"missing or unknown function descriptor");
 
     if (library.device != device || !name.length) return invalid(error, @"missing function name or library on this device");
-    if (specialization) {
-        MTLFunctionDescriptor *function = [MTLFunctionDescriptor new];
-        function.name = name;
-        function.specializedName = specialization.specializedName;
-        function.constantValues = specialization.constantValues;
+    function.name = name;
+    function.specializedName = specialization.specializedName;
+    function.constantValues = specialization.constantValues;
+    return library;
+}
+
+id<MTLFunction> resolve(id<MTLDevice> device, MTL4FunctionDescriptor *descriptor, NSError **error) {
+    MTLFunctionDescriptor *function = [MTLFunctionDescriptor new];
+    id<MTLLibrary> library = resolveLibrary(device, descriptor, function, error);
+    if (!library) return nil;
+    if ([descriptor isKindOfClass:MTL4SpecializedFunctionDescriptor.class])
         return [library newFunctionWithDescriptor:function error:error];
-    }
-    return [library newFunctionWithName:name] ?: invalid(error, [NSString stringWithFormat:@"no function named %@ in library", name]);
+    return [library newFunctionWithName:function.name] ?: invalid(error, [NSString stringWithFormat:@"no function named %@ in library", function.name]);
 }
 
 MTLLinkedFunctions *linkStage(id<MTLDevice> device, MTL4StaticLinkingDescriptor *link, StageLinks *dynamic, NSError **error) {
@@ -320,9 +332,9 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
     if (!task.lookupArchives.count) return @[];
     NSMutableArray *archives = [NSMutableArray arrayWithCapacity:task.lookupArchives.count];
     for (AdrenoArchive4 *archive in task.lookupArchives) {
-        if (![archive isKindOfClass:AdrenoArchive4.class] || archive.binaryArchive.device != self.device)
+        if (![archive isKindOfClass:AdrenoArchive4.class] || archive.owner != self.device)
             return invalid(error, @"lookup archive from another device");
-        [archives addObject:archive.binaryArchive];
+        if (archive.binaryArchive) [archives addObject:archive.binaryArchive];
     }
     return archives;
 }
@@ -343,18 +355,27 @@ static id<MTL4CompilerTask> schedule(id<MTL4Compiler> compiler, id (^compile)(NS
 - (id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
                                      compilerTaskOptions:(MTL4CompilerTaskOptions *)options
                                                    error:(NSError **)error {
-    // The archives contain linked pipelines only. A standalone function always takes the miss path.
-    if (![self archivesForTask:options error:error]) return nil;
-    id<MTLFunction> source = resolve(self.device, descriptor.functionDescriptor, error);
+    Archives *archives = [self archivesForTask:options error:error];
+    if (!archives) return nil;
+    MTLFunctionDescriptor *function = [MTLFunctionDescriptor new];
+    id<MTLLibrary> library = resolveLibrary(self.device, descriptor.functionDescriptor, function, error);
+    if (!library) return nil;
+    function.options = MTLFunctionOptionCompileToBinary;
+    if (descriptor.options & MTL4BinaryFunctionOptionPipelineIndependent) function.options |= MTLFunctionOptionPipelineIndependent;
+    for (AdrenoArchive4 *archive in options.lookupArchives) {
+        id<MTL4BinaryFunction> hit = [archive newBinaryFunctionWithDescriptor:descriptor error:nil];
+        if (hit) {
+            [_serializer captureFunction:descriptor translated:function library:library];
+            return hit;
+        }
+    }
+    id<MTLFunction> source = [library newFunctionWithDescriptor:function error:error];
     if (!source) return nil;
     if (source.functionType != MTLFunctionTypeVisible && source.functionType != MTLFunctionTypeIntersection)
         return invalid(error, @"only visible and intersection functions can be linked as binary functions");
-    AdrenoBinaryFunction *binary = [[AdrenoBinaryFunction alloc] initWithFunctionDescriptor:descriptor];
+    AdrenoBinaryFunction *binary = [[AdrenoBinaryFunction alloc] initWithDescriptor:descriptor source:source];
     if (!binary) return invalid(error, @"could not create a binary function");
-    binary->_function = source;
-    binary.binaryName = descriptor.name ?: source.name;
-    binary.pipelineIndependent = (descriptor.options & MTL4BinaryFunctionOptionPipelineIndependent) != 0;
-    [_serializer captureFunction:descriptor];
+    [_serializer captureFunction:descriptor translated:function library:library];
     return binary;
 }
 

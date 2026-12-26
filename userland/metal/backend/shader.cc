@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "device.h"
 #include "tu_shader.h"
+#include "tu_pipeline.h"
 #include "util/blob.h"
 
 namespace adreno {
@@ -15,6 +16,22 @@ static bool makeTessellationBuffer(tu_device *tu) {
                                                     TU_BO_ALLOC_INTERNAL_RESOURCE, "tess") == VK_SUCCESS;
     mtx_unlock(&tu->mutex);
     return made;
+}
+
+unsigned programs(VkPipeline handle, std::span<Program> out) {
+    if (!handle) return 0;
+    const auto *pipeline = tu_pipeline_from_handle(handle);
+    unsigned n = 0;
+    // tu_shader_upload allocates the primary binary first, then binning and safe-constant variants.
+    for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL, MESA_SHADER_GEOMETRY,
+                       MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+        const auto *shader = pipeline->shaders[stage];
+        if (!shader || !shader->variant || !shader->bo.iova || n == out.size()) continue;
+        const uint32_t bytes = shader->variant->info.size;
+        if (bytes && bytes <= shader->bo.size)
+            out[n++] = {shader->bo.iova, bytes, mesa_to_vk_shader_stage(stage)};
+    }
+    return n;
 }
 
 ShaderCode *loadShader(Device *d, std::span<const uint8_t> code) {

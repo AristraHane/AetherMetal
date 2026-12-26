@@ -165,6 +165,7 @@
         vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
         _arguments.rewrite();
     }
+    [_programCapture recordPipeline:fitting->_pipeline computeType:nil];
     _bound = fitting;
     if (_type == MTLDispatchTypeSerial) hazards.beginScope();
     _arguments.forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
@@ -285,6 +286,7 @@
     });
     hazards.access(_indirect);
     record(_commands, hazards.take());
+    [_programCapture recordPipeline:kernel->_pipeline computeType:nil];
     vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, kernel->_pipeline);
     vkCmdPushConstants(_commands, gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
                        sizeof arguments, &arguments);
@@ -385,6 +387,7 @@
     AdrenoComputePipeline *__unsafe_unretained bound = nil;
     for (n = 0; n < count; n++) {
         AdrenoComputePipeline *__unsafe_unretained pipeline = kernels[n % kernels.size()].pipeline;
+        [_programCapture recordPipeline:pipeline->_pipeline computeType:nil];
         if (pipeline != bound) vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->_pipeline);
         bound = pipeline;
         vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
@@ -486,7 +489,11 @@ REFUSED(encodeStartIf:(id<MTLBuffer>)buffer offset:(NSUInteger)offset comparison
 - (BOOL)encodeEndWhile { return NO; }
 - (BOOL)encodeEndIf { return NO; }
 
-REFUSED(setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index)
+- (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index {
+    AdrenoBuffer *all = _device->_everywhere;
+    if (index >= 31 || !all || buffer >= all->_length) return [self refuse:_cmd];
+    _arguments.setBuffer(buffer ? all : nil, buffer, index);
+}
 REFUSED_OBJECT(newKernelDebugInfo)
 
 @end

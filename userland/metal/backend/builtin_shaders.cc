@@ -301,6 +301,209 @@ void keepUserIDs(const Rows &rows) {
     nir_store_global(b, user, instance, .align_mul = 4);
 }
 
+// One invocation per 16-byte block. No archived value is used as a device address. The reference
+// list is sorted by source address for encoding, and supplied in the caller's order for decoding.
+struct Archive {
+    using A = adreno::ArchiveRows;
+    const Rows &r;
+    nir_builder *b = r.b;
+
+    nir_def *add(nir_def *base, nir_def *offset) const { return nir_iadd(b, base, nir_u2u64(b, offset)); }
+    nir_def *load(nir_def *base, uint32_t offset, unsigned words = 1) const {
+        return nir_load_global(b, words, 32, nir_iadd_imm(b, base, offset), .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+    }
+    nir_def *wide(nir_def *base, uint32_t offset) const { return nir_pack_64_2x32(b, load(base, offset, 2)); }
+    nir_def *join(nir_def *lo, nir_def *hi) const {
+        return nir_vec4(b, nir_channel(b, lo, 0), nir_channel(b, lo, 1), nir_channel(b, hi, 0), nir_channel(b, hi, 1));
+    }
+    nir_def *reference(nir_def *index) const {
+        return add(r.address(offsetof(A, references)), nir_ishl_imm(b, index, 4));
+    }
+    nir_def *relocate(nir_def *value, nir_def *offset, bool reading) const {
+        nir_def *count = r.word(offsetof(A, known)), *zero = nir_imm_int64(b, 0);
+        if (reading) {
+            // Slot zero denotes an inactive instance.
+            nir_def *index = nir_iadd_imm(b, nir_u2u32(b, value), -1);
+            nir_push_if(b, nir_ult(b, index, count));
+            nir_def *address = nir_iadd(b, wide(reference(index), 0), offset);
+            nir_pop_if(b, nullptr);
+            return nir_if_phi(b, address, zero);
+        }
+        nir_def *base = nir_isub(b, value, offset);
+        auto *lo = nir_local_variable_create(b->impl, glsl_uint_type(), "first");
+        auto *hi = nir_local_variable_create(b->impl, glsl_uint_type(), "last");
+        nir_store_var(b, lo, nir_imm_int(b, 0), 1);
+        nir_store_var(b, hi, count, 1);
+        nir_push_loop(b);
+        nir_def *first = nir_load_var(b, lo), *last = nir_load_var(b, hi);
+        nir_break_if(b, nir_uge(b, first, last));
+        nir_def *mid = nir_ushr_imm(b, nir_iadd(b, first, last), 1);
+        nir_def *less = nir_ult(b, wide(reference(mid), 0), base);
+        nir_store_var(b, lo, nir_bcsel(b, less, nir_iadd_imm(b, mid, 1), first), 1);
+        nir_store_var(b, hi, nir_bcsel(b, less, last, mid), 1);
+        nir_pop_loop(b, nullptr);
+        nir_def *index = nir_load_var(b, lo);
+        nir_push_if(b, nir_ult(b, index, count));
+        nir_def *entry = reference(index);
+        nir_def *slot = nir_u2u64(b, nir_iadd_imm(b, load(entry, 8), 1));
+        nir_def *encoded = nir_bcsel(b, nir_ieq(b, wide(entry, 0), base), slot, zero);
+        nir_pop_if(b, nullptr);
+        return nir_if_phi(b, encoded, zero);
+    }
+
+    void copy(bool reading) const {
+        using Info = adreno::AccelerationArchive;
+        nir_def *file = r.address(offsetof(A, archive)), *structure = r.address(offsetof(A, structure));
+        nir_def *side = r.address(offsetof(A, side)), *body = nir_iadd_imm(b, file, sizeof(Info));
+        nir_def *src = reading ? body : structure, *dst = reading ? structure : body;
+        nir_def *at = nir_iadd(b, nir_channel(b, r.at, 0), nir_imul_imm(b, nir_channel(b, r.at, 1), adreno::archiveWidth));
+        nir_def *bytes = r.word(offsetof(Info, structureSize)), *capacity = r.word(offsetof(Info, sideBytes));
+        nir_def *instances = r.word(offsetof(Info, instances)), *zero = nir_imm_int(b, 0), *none = nir_imm_int64(b, 0);
+        nir_def *valid = nir_ult(b, at, nir_ushr_imm(b, nir_iadd(b, bytes, capacity), 4));
+        nir_def *payload = capacity;
+        if (reading) {
+            payload = load(file, offsetof(Info, sideBytes));
+            valid = nir_iand(b, valid, nir_ieq_imm(b, load(file, offsetof(Info, signature)), adreno::archiveSignature));
+            valid = nir_iand(b, valid, nir_ieq(b, load(file, offsetof(Info, instances)), instances));
+            valid = nir_iand(b, valid, nir_ieq(b, wide(file, offsetof(Info, structureSize)), nir_u2u64(b, bytes)));
+            valid = nir_iand(b, valid, nir_uge(b, capacity, payload));
+            valid = nir_iand(b, valid, nir_ieq_imm(b, nir_iand_imm(b, payload, 15), 0));
+            nir_def *length = nir_u2u64(b, nir_iadd_imm(b, nir_iadd(b, bytes, payload), sizeof(Info)));
+            valid = nir_iand(b, valid, nir_ieq(b, wide(file, offsetof(Info, serializedSize)), length));
+        }
+        nir_push_if(b, valid);
+        nir_def *offset = nir_ishl_imm(b, at, 4);
+        if (!reading) {
+            nir_push_if(b, nir_ult_imm(b, offset, sizeof(Info)));
+            nir_store_global(b, load(add(r.record, offset), 0, 4), add(file, offset), .align_mul = 4);
+            nir_pop_if(b, nullptr);
+        }
+
+        // A restored table keeps its geometry count in the header, so a later export also works
+        // before this command buffer has run. Bytes beyond a compacted BVH or a table are zero.
+        constexpr unsigned groupField = shader::sideTableOffset + 8;
+        nir_def *given = r.word(offsetof(A, groups));
+        nir_def *groups = nir_bcsel(b, nir_ine_imm(b, given, 0), given, load(src, groupField));
+        nir_def *entries = nir_umin(b, groups, nir_ushr_imm(b, payload, 4));
+        nir_def *empty = nir_vec4(b, zero, zero, zero, zero);
+        nir_push_if(b, nir_ult(b, offset, bytes));
+        nir_def *live = nir_umin(b, bytes, load(src, shader::structureCompactedSize));
+        nir_def *input = add(src, offset);
+        nir_def *word = load(input, 0, 4);
+        nir_def *lo = nir_channels(b, word, 3), *hi = nir_channels(b, word, 12);
+        nir_def *nodes = nir_pack_64_2x32(b, hi);
+        nodes = reading ? nir_iadd(b, nodes, structure) : nir_isub(b, nodes, structure);
+        word = nir_bcsel(b, nir_ieq_imm(b, offset, 16), join(lo, nir_unpack_64_2x32(b, nodes)), word);
+        nir_def *table = reading ? nir_bcsel(b, nir_ine_imm(b, entries, 0), side, none) : none;
+        nir_def *addresses = join(nir_unpack_64_2x32(b, reading ? structure : none), nir_unpack_64_2x32(b, table));
+        word = nir_bcsel(b, nir_ieq_imm(b, offset, 80), addresses, word);
+        word = nir_bcsel(b, nir_ieq_imm(b, offset, groupField), nir_vec4(b, groups, zero, zero, zero), word);
+        word = nir_bcsel(b, nir_ieq_imm(b, offset, 112), empty, word);
+
+        nir_def *slot = nir_iadd_imm(b, nir_ushr_imm(b, offset, 7), -1);
+        nir_def *active = nir_iand(b, nir_ine_imm(b, instances, 0), nir_ult(b, slot, load(src, shader::structureInstances)));
+        active = nir_iand(b, active, nir_ieq_imm(b, nir_iand_imm(b, offset, 127), 0));
+        active = nir_iand(b, active, nir_uge(b, bytes, nir_iadd_imm(b, offset, 128)));
+        nir_push_if(b, active);
+        nir_def *relative = nir_u2u64(b, load(input, shader::instanceNodesOffset));
+        nir_def *fixed = relocate(nir_pack_64_2x32(b, lo), relative, reading);
+        nir_def *relocated = join(nir_unpack_64_2x32(b, fixed), hi);
+        nir_pop_if(b, nullptr);
+        word = nir_if_phi(b, relocated, word);
+        nir_store_global(b, nir_bcsel(b, nir_ult(b, offset, live), word, empty), add(dst, offset), .align_mul = 4);
+
+        nir_push_else(b, nullptr);
+        nir_def *delta = nir_isub(b, offset, bytes);
+        nir_def *in = reading ? add(body, offset) : add(side, delta);
+        nir_def *out = reading ? add(side, delta) : add(body, offset);
+        nir_def *data = load(in, 0, 4);
+        nir_def *pointer = nir_pack_64_2x32(b, nir_channels(b, data, 12));
+        nir_def *pos = reading ? pointer : nir_isub(b, pointer, side);
+        nir_def *bounded = nir_iand(b, nir_ine_imm(b, pos, 0), nir_ult(b, pos, nir_u2u64(b, payload)));
+        nir_def *address = nir_bcsel(b, bounded, reading ? nir_iadd(b, side, pos) : pos, none);
+        nir_def *entry = join(nir_channels(b, data, 3), nir_unpack_64_2x32(b, address));
+        data = nir_bcsel(b, nir_ult(b, nir_ushr_imm(b, delta, 4), entries), entry, data);
+        nir_store_global(b, nir_bcsel(b, nir_ult(b, delta, payload), data, empty), out, .align_mul = 4);
+        nir_pop_if(b, nullptr);
+        nir_pop_if(b, nullptr);
+    }
+};
+
+void serializeBVH(const Rows &r) { Archive{r}.copy(false); }
+void deserializeBVH(const Rows &r) { Archive{r}.copy(true); }
+
+static_assert(offsetof(tu_accel_struct_header, bvh_ptr) == 24 && offsetof(tu_accel_struct_header, self_ptr) == 80 &&
+              offsetof(tu_accel_struct_header, compacted_size) == shader::structureCompactedSize &&
+              offsetof(tu_accel_struct_header, instance_count) == shader::structureInstances);
+
+// Measure the tree the GPU actually built. Each node has a parent link immediately
+// before the node array, in reverse order. Each branch may leave seven siblings pending.
+void measureBVH(const Rows &r) {
+    using A = adreno::MeasureRows;
+    using S = adreno::GenericSizes;
+    nir_builder *b = r.b;
+    const Archive reads{r};
+    nir_def *structure = r.address(offsetof(A, structure)), *target = r.address(offsetof(A, target));
+    nir_def *node = nir_iadd(b, nir_channel(b, r.at, 0), nir_imul_imm(b, nir_channel(b, r.at, 1), adreno::archiveWidth));
+    nir_def *start = nir_isub(b, reads.wide(structure, offsetof(tu_accel_struct_header, bvh_ptr)), structure);
+    nir_def *bytes = nir_umin(b, r.word(offsetof(A, bytes)), reads.load(structure, shader::structureCompactedSize));
+    nir_def *offset = nir_u2u32(b, start);
+    nir_def *valid = nir_iand(b, nir_ult(b, start, nir_u2u64(b, bytes)), nir_uge_imm(b, offset, shader::instanceStride));
+    nir_def *count = nir_ushr_imm(b, nir_isub(b, bytes, offset), 6);
+    nir_def *limit = nir_umin(b, count, nir_ushr_imm(b, offset, 2));
+    nir_push_if(b, nir_iand(b, valid, nir_ult(b, node, limit)));
+    nir_def *base = nir_iadd(b, structure, start);
+    nir_def *tlas = nir_ine_imm(b, r.word(offsetof(A, instances)), 0);
+    nir_def *version = r.word(offsetof(A, version));
+    nir_push_if(b, nir_ieq_imm(b, version, 0));
+    auto *current = nir_local_variable_create(b->impl, glsl_uint_type(), "node");
+    auto *levels = nir_local_variable_create(b->impl, glsl_uint_type(), "levels");
+    nir_store_var(b, current, node, 1);
+    nir_store_var(b, levels, nir_imm_int(b, 0), 1);
+    nir_push_loop(b);
+    nir_def *index = nir_load_var(b, current), *depth = nir_load_var(b, levels);
+    nir_break_if(b, nir_ior(b, nir_ieq_imm(b, index, 0), nir_uge(b, index, limit)));
+    // Every parent has a lower index, even after compaction. A bad link must never cause a loop.
+    nir_def *distance = nir_ishl_imm(b, nir_iadd_imm(b, index, 1), 2);
+    nir_def *parent = reads.load(nir_isub(b, base, nir_u2u64(b, distance)), 0);
+    nir_break_if(b, nir_uge(b, parent, index));
+    nir_store_var(b, current, parent, 1);
+    nir_store_var(b, levels, nir_iadd_imm(b, depth, 1), 1);
+    nir_pop_loop(b, nullptr);
+    nir_def *stack = nir_imul_imm(b, nir_umax(b, nir_load_var(b, levels), nir_imm_int(b, 1)), 7);
+    stack = nir_iadd(b, stack, nir_bcsel(b, tlas, nir_imm_int(b, 2), nir_imm_int(b, 0)));
+    nir_global_atomic(b, 32, target, stack, .atomic_op = nir_atomic_op_umax);
+    nir_push_else(b, nullptr);
+    nir_def *p = reads.add(base, nir_ishl_imm(b, node, 6));
+    nir_def *flags = reads.load(p, offsetof(tu_leaf_node, type_flags));
+    auto add = [&](uint32_t at, nir_def *n) {
+        nir_global_atomic(b, 32, nir_iadd_imm(b, target, at), n, .atomic_op = nir_atomic_op_iadd);
+    };
+    nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, flags, TU_NODE_TYPE_LEAF), 0));
+    nir_push_if(b, tlas);
+    add(offsetof(S, leaves), nir_imm_int(b, 64));
+    add(offsetof(S, transforms), nir_imm_int(b, 64));
+    nir_push_else(b, nullptr);
+    add(offsetof(S, leaves), nir_imm_int(b, 48));
+    nir_def *box = nir_ine_imm(b, nir_iand_imm(b, flags, TU_NODE_TYPE_AABB), 0);
+    add(offsetof(S, primitives), nir_bcsel(b, box, nir_imm_int(b, 16), nir_imm_int(b, 48)));
+    nir_pop_if(b, nullptr);
+    nir_push_else(b, nullptr);
+    add(offsetof(S, inner), nir_imm_int(b, 48));
+    nir_pop_if(b, nullptr);
+    nir_push_if(b, nir_ieq_imm(b, node, 0));
+    nir_def *groups = r.word(offsetof(A, groups));
+    groups = nir_bcsel(b, nir_ieq_imm(b, groups, UINT32_MAX), reads.load(structure, shader::sideTableOffset + 8), groups);
+    nir_def *geom = nir_ishl(b, groups, nir_bcsel(b, nir_ieq_imm(b, version, 1), nir_imm_int(b, 3), nir_imm_int(b, 4)));
+    nir_def *table = nir_ishl_imm(b, groups, 4), *side = r.word(offsetof(A, sideBytes));
+    nir_def *extra = nir_isub(b, nir_umax(b, side, table), table);
+    nir_store_global(b, geom, nir_iadd_imm(b, target, offsetof(S, geometries)), .align_mul = 4);
+    nir_store_global(b, extra, nir_iadd_imm(b, target, offsetof(S, data)), .align_mul = 4);
+    nir_pop_if(b, nullptr);
+    nir_pop_if(b, nullptr);
+    nir_pop_if(b, nullptr);
+}
+
 void convertMatrix(const Rows &rows) {
     const Instances in{rows};
     copyMatrix(in, in.source, in.target);
@@ -347,10 +550,12 @@ void accumulateVisibility(const Rows &rows) {
     nir_builder *b = rows.b;
     nir_def *index = nir_channel(b, rows.at, 0);
     nir_def *pair = nir_iadd(b, rows.record, nir_u2u64(b, nir_ishl_imm(b, index, 4)));
-    nir_def *dest = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, pair, .align_mul = 8));
+    nir_def *tagged = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, pair, .align_mul = 8));
+    nir_def *dest = nir_iand_imm(b, tagged, -2);
     nir_def *delta = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, nir_iadd_imm(b, pair, 8), .align_mul = 8));
     nir_def *prior = nir_pack_64_2x32(b, nir_load_global(b, 2, 32, dest, .align_mul = 8));
-    nir_store_global(b, nir_unpack_64_2x32(b, nir_iadd(b, prior, delta)), dest, .align_mul = 8);
+    nir_def *value = nir_bcsel(b, nir_ieq(b, tagged, dest), nir_iadd(b, prior, delta), delta);
+    nir_store_global(b, nir_unpack_64_2x32(b, value), dest, .align_mul = 8);
 }
 
 void resolveSamples(const Rows &rows) {
@@ -619,7 +824,7 @@ int main() {
     printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_command_step = {adreno_command_step_0, %zu};\n",
            patching);
     void (*const conversions[])(const Rows &) = {decode, encode, convertInstances, keepUserIDs, convertMatrix, convertTimes,
-                                                         resolveSamples, accumulateVisibility};        // by adreno::Conversion
+                                                         resolveSamples, accumulateVisibility, serializeBVH, deserializeBVH, measureBVH};        // by adreno::Conversion
     size_t conversionSizes[std::size(conversions)];
     for (unsigned i = 0; i < std::size(conversions); i++)
         if (!(conversionSizes[i] = printCompute(compiler, "adreno_conversion", i, conversion(nirOptions, conversions[i]))))

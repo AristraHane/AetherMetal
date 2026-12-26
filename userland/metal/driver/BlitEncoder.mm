@@ -401,8 +401,47 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
 - (void)invalidateCompressedTexture:(id<MTLTexture>)texture {}
 - (void)invalidateCompressedTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {}
 
-REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
-              bytes:(const void *)bytes length:(NSUInteger)length)
+// Upload one strip of repeated blocks. All copies of that strip, including those
+// to a private texture, are GPU transfers. Never keep a pointer to caller bytes.
+- (void)fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
+              bytes:(const void *)bytes length:(NSUInteger)length {
+    auto *target = (AdrenoTexture *)texture;
+    if (!target || !isPlain(target) || !bytes || !length) return [self refuse:_cmd];
+    const auto &shape = target->_shape;
+    if (level >= shape.levels || slice >= shape.slices() || shape.samples != 1) return [self refuse:_cmd];
+    const auto &info = format::info(shape.pixelFormat);
+    const MTLSize bounds = shape.sizeOfLevel(level);
+    const MTLSize size = region.size;
+    if (!size.width || !size.height || !size.depth) return;
+    const MTLOrigin at = region.origin;
+    auto valid = [](NSUInteger start, NSUInteger count, NSUInteger limit, NSUInteger block) {
+        return block && start < limit && count <= limit - start && start % block == 0 && (!(count % block) || start + count == limit);
+    };
+    if (!valid(at.x, size.width, bounds.width, info.blockWidth) || !valid(at.y, size.height, bounds.height, info.blockHeight) ||
+        !valid(at.z, size.depth, bounds.depth, 1) || !info.blockBytes || info.blockBytes % length) return [self refuse:_cmd];
+    const NSUInteger row = ((size.width + info.blockWidth - 1) / info.blockWidth) * info.blockBytes;
+    const NSUInteger rows = (size.height + info.blockHeight - 1) / info.blockHeight;
+    const NSUInteger strip = std::min(rows, std::max<NSUInteger>(1, 65536 / row));
+    Slice pattern = _owner->_upkeep.allocate(row * strip, 256);
+    if (!pattern.contents) return [_owner failWithoutMemoryFor:@"texture fill pattern"];
+    auto *data = static_cast<uint8_t *>(pattern.contents);
+    if (length == 1) memset(data, *static_cast<const uint8_t *>(bytes), strip * row);
+    else for (NSUInteger i = 0; i < strip * row; i += length) memcpy(data + i, bytes, length);
+
+    VkBufferImageCopy copy;
+    if (![self region:&copy of:target slice:slice level:level origin:at size:size offset:pattern.offset bytesPerRow:row bytesPerImage:0 options:0])
+        return [self refuse:_cmd];
+    [self orderFrom:nil to:target];
+    copy.imageExtent.depth = 1;
+    for (NSUInteger z = 0; z < size.depth; z++) {
+        copy.imageOffset.z = int32_t(at.z + z);
+        for (NSUInteger y = 0; y < size.height; y += strip * info.blockHeight) {
+            copy.imageOffset.y = int32_t(at.y + y);
+            copy.imageExtent.height = uint32_t(std::min(size.height - y, strip * info.blockHeight));
+            vkCmdCopyBufferToImage(_commands, pattern.buffer, target->_image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        }
+    }
+}
 REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region color:(MTLClearColor)color)
 REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region color:(MTLClearColor)color
         pixelFormat:(MTLPixelFormat)format)

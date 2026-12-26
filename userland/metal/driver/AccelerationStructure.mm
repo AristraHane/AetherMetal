@@ -247,10 +247,10 @@ Blueprint::Blueprint(MTLAccelerationStructureDescriptor *descriptor, AdrenoDevic
         if (ranges.shortInput) missing = @"an acceleration structure input outside of its buffer range";
     }
     const MTLAccelerationStructureUsage usage = descriptor.usage;
-    // Turnip refits by building again. That would not fit in memory that only had to hold a compacted structure, so one that is to be
-    // refitted says that it does not get any smaller.
-    flags = usage & MTLAccelerationStructureUsageRefit ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR
-                                                       : VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    // Always ask for the extent of live nodes. The encoder separately reserves enough
+    // space for a future refit, which Turnip performs by rebuilding.
+    flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    if (usage & MTLAccelerationStructureUsageRefit) flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     if (usage & MTLAccelerationStructureUsagePreferFastBuild) flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
     else if (usage & MTLAccelerationStructureUsagePreferFastIntersection) flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     if (usage & MTLAccelerationStructureUsageMinimizeMemory) flags |= VK_BUILD_ACCELERATION_STRUCTURE_LOW_MEMORY_BIT_KHR;

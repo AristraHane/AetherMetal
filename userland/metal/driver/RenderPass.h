@@ -41,6 +41,7 @@ struct PassPart {
         VkQueryPool pool;
         uint32_t index;
         VkDeviceSize offset;                           // in the visibility result buffer
+        bool continuation;                             // the preceding hardware pass already wrote the first part
     };
     std::vector<Query> queries;
     std::vector<MeshCommands> meshes;

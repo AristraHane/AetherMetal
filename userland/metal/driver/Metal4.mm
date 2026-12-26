@@ -240,6 +240,71 @@ Units unitsOfStages(MTLStages stages) {
 - (void)clearMLCommandEncoderList;
 @end
 
+// ---- Metal tools
+
+@protocol AdrenoMappedBinary
+- (instancetype)initWithMappedAddress:(uint64_t)address mappedSize:(uint64_t)size binaryUniqueId:(uint64_t)identifier type:(NSString *)type;
+@end
+@protocol AdrenoAddressTable
+- (instancetype)initWithEncoderMappings:(NSArray *)mappings perInvocationMappings:(NSArray *)invocations internalMappings:(NSDictionary *)internal;
+@end
+
+@implementation AdrenoProgramCapture {
+    NSMutableArray<NSMutableArray *> *_invocations;
+    NSMutableDictionary<NSNumber *, id> *_binaries;
+    Class _mappingClass, _tableClass;
+}
+
+- (instancetype)initWithBatchOffset:(uint32_t)first {
+    if (!(self = [super init])) return nil;
+    _mappingClass = NSClassFromString(@"_MTLProgramAddressTableMappedBinary");
+    _tableClass = NSClassFromString(@"_MTLProgramAddressTable");
+    if (![_mappingClass instancesRespondToSelector:@selector(initWithMappedAddress:mappedSize:binaryUniqueId:type:)] ||
+        ![_tableClass instancesRespondToSelector:@selector(initWithEncoderMappings:perInvocationMappings:internalMappings:)]) return nil;
+    _invocations = [NSMutableArray new];
+    _binaries = [NSMutableDictionary new];
+    _offset = first;
+    return self;
+}
+- (void)beginInvocation { [_invocations addObject:[NSMutableArray new]]; }
+- (BOOL)batchRangeMin:(uint32_t *)first max:(uint32_t *)last {
+    if (first) *first = _offset;
+    if (last) *last = _offset + uint32_t(_invocations.count ?: 1) - 1;
+    return _invocations.count != 0;
+}
+- (void)recordPipeline:(VkPipeline)pipeline computeType:(NSString *)type {
+    adreno::Program ranges[6];
+    unsigned n = adreno::programs(pipeline, ranges);
+    for (unsigned i = 0; i < n; ++i) {
+        const auto &program = ranges[i];
+        NSNumber *key = @(program.address);
+        id mapping = _binaries[key];
+        if (!mapping) {
+            NSString *name;
+            switch (program.stage) {
+            case VK_SHADER_STAGE_VERTEX_BIT: name = @"vertex"; break;
+            case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT: name = @"tessellationControl"; break;
+            case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: name = @"tessellationEvaluation"; break;
+            case VK_SHADER_STAGE_GEOMETRY_BIT: name = @"geometry"; break;
+            case VK_SHADER_STAGE_FRAGMENT_BIT: name = @"fragment"; break;
+            default: name = type ?: @"compute"; break;
+            }
+            // The pipeline retains its shader allocation for the command buffer's lifetime.
+            mapping = [(id<AdrenoMappedBinary>)[_mappingClass alloc] initWithMappedAddress:program.address
+                         mappedSize:program.bytes binaryUniqueId:program.address type:name];
+            if (!mapping) continue;
+            _binaries[key] = mapping;
+        }
+        NSMutableArray *current = _invocations.lastObject;
+        if (![current containsObject:mapping]) [current addObject:mapping];
+    }
+}
+- (id)table {
+    return [(id<AdrenoAddressTable>)[_tableClass alloc] initWithEncoderMappings:@[]
+             perInvocationMappings:[_invocations copy] internalMappings:@{}];
+}
+@end
+
 @implementation AdrenoCommandBuffer4
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device {
@@ -249,6 +314,7 @@ Units unitsOfStages(MTLStages stages) {
 - (void)begin __attribute__((objc_direct)) {
     // preCommit: enumerates a buffer's network encoders. Do not submit them a second time on reuse.
     if ([self respondsToSelector:@selector(clearMLCommandEncoderList)]) [self clearMLCommandEncoderList];
+    _nextBatch = 0;
     _work = (AdrenoCommandBuffer *)[_device->_recorder commandBuffer];
     _beforeCommands = 0;
 }
@@ -342,8 +408,19 @@ typedef union {
     struct { uint32_t type : 8, index : 24, flags; uint64_t data, end; } compute;
     struct { uint32_t type : 8, index : 24, flags; uint64_t data, end; } render;
 } SampleRecord;
-REFUSED_OBJECT(sampledComputeCommandEncoder:(SampleRecord *)samples capacity:(NSUInteger)capacity)
-REFUSED_OBJECT(sampledRenderCommandEncoderWithDescriptor:(id)descriptor programInfoBuffer:(SampleRecord *)buffer capacity:(NSUInteger)capacity)
+// Metal 4 uses a null record buffer and returns an address table at the end of encoding.
+- (id)sampledComputeCommandEncoder:(SampleRecord *)samples capacity:(NSUInteger)capacity {
+    if (samples) return nil;
+    auto *encoder = [[AdrenoComputeEncoder4 alloc] initWithCommandBuffer:self];
+    encoder.programCapture = [[AdrenoProgramCapture alloc] initWithBatchOffset:_nextBatch];
+    return encoder.programCapture ? encoder : nil;
+}
+- (id)sampledRenderCommandEncoderWithDescriptor:(id)descriptor programInfoBuffer:(SampleRecord *)buffer capacity:(NSUInteger)capacity {
+    if (buffer) return nil;
+    auto *encoder = [[AdrenoRenderEncoder4 alloc] initWithCommandBuffer:self descriptor:descriptor options:MTL4RenderEncoderOptionNone];
+    encoder.programCapture = [[AdrenoProgramCapture alloc] initWithBatchOffset:_nextBatch];
+    return encoder.programCapture ? encoder : nil;
+}
 
 @end
 
