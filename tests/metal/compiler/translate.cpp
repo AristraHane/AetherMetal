@@ -4,6 +4,7 @@
 #include "../../../userland/metal/compiler/compiler.h"
 #include "../../../userland/metal/compiler/machine_code.h"
 
+#include <cstddef>
 #include <cstring>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/LLVMContext.h>
@@ -11,6 +12,14 @@
 
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
+
+extern "C" __attribute__((visibility("default"))) bool matches_layout(size_t key, size_t arguments, size_t stage, size_t inputs,
+                                                                     size_t width, size_t varyings, size_t code) {
+    using namespace shader;
+    return key == sizeof(CompileKey) && arguments == sizeof(Arguments) && stage == sizeof(CompiledStage) &&
+           inputs == offsetof(CompileKey, varyings) && width == offsetof(CompiledStage, threadExecutionWidth) &&
+           varyings == offsetof(CompiledStage, varyings) && code == offsetof(CompiledStage, codeBytes);
+}
 
 // Returns the NIR's size, or -1 with a sentence in error.
 extern "C" __attribute__((visibility("default"))) int64_t translate(const void *bitcode, size_t size, const shader::CompileKey *key, shader::CompiledStage *stage, void *nir, size_t capacity, char error[512]) try {

@@ -16,7 +16,9 @@ class Refused(Exception):
 
 class CompileKey(c.Structure):
     _fields_ = [('stage', c.c_uint8), ('samples', c.c_uint8), ('amplification', c.c_uint8), ('flipsPointCoord', c.c_uint8),
-                ('tessellation', c.c_uint8 * 4), ('threads', c.c_uint16 * 3), ('colorCodes', c.c_uint16), ('codedTextures', c.c_uint64), ('varyings', c.c_uint32 * 32)]
+                ('tessellation', c.c_uint8 * 4), ('threads', c.c_uint16 * 3), ('colorCodes', c.c_uint16), ('codedTextures', c.c_uint64),
+                ('meshed', c.c_uint8), ('tile', c.c_uint8), ('srgbColors', c.c_uint8), ('turns', c.c_uint8), ('signedColors', c.c_uint8),
+                ('unused', c.c_uint8 * 3), ('varyings', c.c_uint32 * 32)]
 
 
 class SamplerState(c.Structure):
@@ -27,13 +29,20 @@ class SamplerState(c.Structure):
 
 class Arguments(c.Structure):
     _fields_ = [('buffers', c.c_uint32), ('writtenBuffers', c.c_uint32), ('textures', c.c_uint64 * 2), ('writtenTextures', c.c_uint64 * 2),
-                ('samplers', c.c_uint32), ('threadgroupBuffers', c.c_uint32), ('readsGrid', c.c_uint32), ('tessellated', c.c_uint32), ('codedTextures', c.c_uint64)]
+                ('samplers', c.c_uint32), ('threadgroupBuffers', c.c_uint32), ('readsGrid', c.c_uint32), ('tessellated', c.c_uint32), ('codedTextures', c.c_uint64),
+                ('imageblock', c.c_uint64), ('meshes', c.c_uint64)]
+
+
+class MeshShape(c.Structure):
+    _fields_ = [(name, c.c_uint32) for name in ('slotBytes', 'vertices', 'corners', 'payloadBytes', 'mostThreadgroups')]
 
 
 class CompiledStage(c.Structure):
     _fields_ = [('key', CompileKey), ('arguments', Arguments), ('constantSamplers', c.c_uint32), ('constantSampler', SamplerState * 16),
                 ('threadgroupBytes', c.c_uint32), ('threads', c.c_uint16 * 3), ('threadExecutionWidth', c.c_uint16), ('maxTotalThreads', c.c_uint16),
-                ('readsAttachments', c.c_uint8), ('writesAttachments', c.c_uint8), ('vertexAttributes', c.c_uint32), ('floatAttributes', c.c_uint32), ('varyings', c.c_uint32 * 32), ('codeBytes', c.c_uint32 * 3)]
+                ('readsAttachments', c.c_uint8), ('writesAttachments', c.c_uint8), ('flags', c.c_uint8), ('ordered', c.c_uint8), ('imageblockBytes', c.c_uint32),
+                ('vertexAttributes', c.c_uint32), ('floatAttributes', c.c_uint32), ('varyings', c.c_uint32 * 32), ('mesh', MeshShape), ('encodedDraws', c.c_uint32),
+                ('tableFunctions', c.c_uint32 * 32), ('codeBytes', c.c_uint32 * 3)]
 
 
 class Draw(c.Structure):
@@ -46,6 +55,15 @@ class Draw(c.Structure):
 
 BUILD = Path(os.environ['METAL_COMPILER_LAB'])
 _compiler = c.CDLL(str(BUILD / 'compiler.so'), os.RTLD_LOCAL | os.RTLD_NOW)
+# translate copies the whole header into Python-owned storage. Check the ABI before exchanging any stage.
+_layout = (c.sizeof(CompileKey), c.sizeof(Arguments), c.sizeof(CompiledStage), CompileKey.varyings.offset,
+           CompiledStage.threadExecutionWidth.offset, CompiledStage.varyings.offset, CompiledStage.codeBytes.offset)
+if not hasattr(_compiler, 'matches_layout'):
+    raise RuntimeError('Rebuild compiler.so with the current tests before running the compiler lab')
+_compiler.matches_layout.argtypes = [c.c_size_t] * len(_layout)
+_compiler.matches_layout.restype = c.c_bool
+if not _compiler.matches_layout(*_layout):
+    raise RuntimeError('Compiler lab layout differs from shader_abi.h')
 _compiler.translate.argtypes = [c.c_char_p, c.c_size_t, c.POINTER(CompileKey), c.POINTER(CompiledStage), c.c_void_p, c.c_size_t, c.c_char_p]
 _compiler.translate.restype = c.c_int64
 _nir = c.create_string_buffer(64 << 20)
@@ -60,7 +78,7 @@ def compile(bitcode, stage, samples=1, amplification=1, threads=(0, 0, 0), tesse
     size = _compiler.translate(bitcode, len(bitcode), key, header, _nir, len(_nir), error)
     if size < 0:
         raise Refused(error.value.decode())
-    return _nir.raw[:size], header
+    return c.string_at(_nir, size), header
 
 
 def gpu():
@@ -140,7 +158,7 @@ def record(header, heap, buffers=None, textures=None, samplers=None, threadgroup
     for i in _bits(a.codedTextures):
         out += codes[i]
     if a.readsGrid:
-        out += b''.join(n.to_bytes(4, 'little') for n in (*grid, *(0,) * 6)[:9])
+        out += b''.join(n.to_bytes(4, 'little') for n in (*grid, *(0,) * 11)[:11])
     if a.tessellated:
         out += bytes(-len(out) % 8) + factors
     return Buffer(out or bytes(8)), total

@@ -643,6 +643,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"simd_is_helper_thread", A(isHelper(b))}, {"quad_is_helper_thread", A(isHelper(b))},
 
         // memory
+        {"simdgroup_async_copy_1d", emitSimdCopy}, {"simdgroup_async_copy_2d", emitSimdCopy}, {"wait_simdgroup_events", emitSimdWait},
         {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
         {"memcpy", copyMemory<false>}, {"memmove", copyMemory<true>}, {"memset", fillMemory},
 

@@ -137,6 +137,40 @@ For each of RG32Float and RG32Uint, a 37×23 image has 6,808 sample positions. T
 channels at every position and every pixel of the merged RGBA32 output. The fragment shader writes mask `0xa5`
 and depth values on opposite sides of the depth test on alternating columns. Neither path enables blending.
 
+## SIMD-group copies and matrix products
+
+On a Mac with the `host` and `lab` targets already built, run the offline compiler checks.
+
+```bash
+JOBS=1 python3 -B tests/metal/compiler/run_simd_copy.py
+```
+
+The test creates 42 synthetic AIR kernels, compiles them to Adreno instructions and checks that four
+invalid inputs fail explicitly. A small interpreter replays the generated NIR with 32, 64 and 128 physical
+lanes, six active masks and runtime shapes, pitches and signed origins. It checks exact reads, writes,
+untouched padding, event values and six barriers per lane across 3,780 executions. The interpreter runs
+under the address and undefined behaviour sanitizers. Replay stops before hardware instruction scheduling.
+The separate software Vulkan dispatch test requires the Linux test lab's `gpu.so` and skips on this Mac path.
+
+For a numerical reference on a Mac with a Metal device, run the same public MPS operations used for the
+device check.
+
+```bash
+mkdir -p build
+xcrun --sdk macosx clang -O2 -fobjc-arc -fblocks tests/metal/mps_matrix.m \\
+    -framework Foundation -framework Metal -framework MetalPerformanceShaders -o build/mps_matrix
+build/mps_matrix
+```
+
+On iOS, pass the device under test and a progress block to `runMatrix` in the same source file.
+One `MPSMatrixMultiplication` and eleven `MPSNDArrayMatrixMultiplication` cases cover FP32 and FP16
+up to a 257 × 255 by 255 × 257 product. Every integer partial sum lies between −1,020 and 1,020, so the
+test compares every element exactly. Stage 4 reports the mismatch count. Stage 8 reports an error and
+stage 9 the number of failed cases. All 12 cases passed on the Mac reference device and on one Adreno
+840 with both the app-bundled driver and the system default driver. On the same device the previous
+system driver stopped at case 4 when compiling a 2D SIMD-group copy. This test covers matrix
+multiplication only.
+
 ## Tests without a GPU
 
 ```bash

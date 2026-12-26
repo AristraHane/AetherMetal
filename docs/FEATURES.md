@@ -36,6 +36,24 @@ Upstream TurnipMetal at v0.15.0 refuses these or has only part of them. Most hav
 | OpenGL ES | What the system's OpenGL ES renderer asks of a Metal driver: images of windows, which way up they are, points and lines | – |
 | Displays | Shared events between the window server and the display driver (`GPU_SWAP_EVENTS`), which Core Animation uses once Apple7 is claimed | – |
 
+## SIMD-group copies
+
+The compiler handles `air.simdgroup_async_copy_1d`, `air.simdgroup_async_copy_2d` and
+`air.wait_simdgroup_events` for transfers between device and threadgroup memory in either direction.
+Active lanes cooperate to finish the copy before returning a completed event. A wait orders memory
+at SIMD-group scope. This implementation offers no overlap between a transfer and subsequent arithmetic.
+
+The two-dimensional form takes independent row and column strides in elements, a signed source origin
+and a constant clamp mode. Out-of-bounds reads return zero or the closest source element. Empty sources
+yield zeros. The element size is constant from 1 to 16 bytes. An explicit alignment must be a power of
+two through 16 bytes. The older form without alignment uses byte loads and stores. Tiles must fit in
+threadgroup memory and have distinct destination addresses. Other address spaces, dynamic clamp modes
+and larger elements remain outside the supported range.
+
+The [copy and matrix tests](TESTING.md#simd-group-copies-and-matrix-products) cover the compiler
+and numerical results independently. MPS chooses its own kernels, so a successful matrix product
+cannot establish which copy operations it used.
+
 ## 8× MSAA on Adreno 840
 
 [Turnip checks sample counts per format](https://github.com/GameNative/mesa-turnip/blob/upstream-main/src/freedreno/vulkan/tu_formats.cc#L642-L658).

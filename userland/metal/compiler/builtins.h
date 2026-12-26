@@ -43,6 +43,10 @@ Value emitInlineTensor(const Call &);
 constexpr unsigned inlineTensorWords = 4 + 2 * 16;
 bool tensorSizeFunction(const llvm::Function &);
 
+// simd_copy.cpp: cooperative copies between threadgroup and device memory
+Value emitSimdCopy(const Call &);
+Value emitSimdWait(const Call &);
+
 // matrices.cpp: air.simdgroup_matrix_*
 Value emitMatrix(const Call &);
 
