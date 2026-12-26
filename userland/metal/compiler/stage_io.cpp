@@ -85,7 +85,8 @@ nir_def *Translator::plainSampler(VkFilter filter) { return constantSampler(plai
 
 nir_def *Translator::samplerSlot(const llvm::Value *sampler, bool integers) {
     auto constant = entry.samplers.find(sampler->stripPointerCasts());
-    return integers && constant != entry.samplers.end() ? constantSampler(unfiltered(constant->second)) : heapSlot(sampler);
+    return integers && constant != entry.samplers.end() ? constantSampler(unfiltered(constant->second)) :
+            nir_iand_imm(&b, heapSlot(sampler), shader::samplerSlotMask);
 }
 
 // Whether the function points at arrays of resources that it made itself.
@@ -125,13 +126,15 @@ void Translator::assignArguments() {
         if (auto bytes = input.value("imageblock_data_size")) stage.imageblockBytes = *bytes;
     for (auto &output : entry.outputs)
         if (auto bytes = output ? output->value("imageblock_data_size") : std::nullopt) stage.imageblockBytes = *bytes;
-    if (stage.imageblockBytes && key.samples > 1) throw Refusal("Imageblocks of multisampled render passes are not supported");
     a.codedTextures = key.codedTextures & a.textures[0];
     std::vector<shader::SamplerState> samplers;
     auto add = [&](const shader::SamplerState &state) { if (!llvm::is_contained(samplers, state)) samplers.push_back(state); };
     for (auto &[sampler, state] : entry.samplers) addSamplers(sampler, state, add);
     if (a.codedTextures) add(plain(VK_FILTER_LINEAR));
-    auto readsCube = [](const llvm::Function &f) { return !f.use_empty() && (f.getName().starts_with("air.read_texture_cube") || f.getName().starts_with("air.read_depth_cube")); };
+    auto readsCube = [](const llvm::Function &f) {
+        auto name = f.getName();
+        return !f.use_empty() && (name.starts_with("air.read_") || name.starts_with("air.block_read_")) && name.contains("_cube");
+    };
     if (llvm::any_of(entry.modules, [&](auto *module) { return llvm::any_of(module->functions(), readsCube); })) add(plain(VK_FILTER_NEAREST));
     if (samplers.size() > 16) throw Refusal("The function has more than 16 constexpr samplers");
     llvm::copy(samplers, stage.constantSampler);
@@ -350,6 +353,10 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
             };
             if (is("thread_position_in_grid")) return whole(nir_load_global_invocation_id(&b, 32), nir_load_workgroup_size(&b));
             if (is("threadgroup_position_in_grid")) return whole(nir_load_workgroup_id(&b), nir_imm_ivec3(&b, 1, 1, 1));
+            if (is("threadgroups_per_grid")) {
+                nir_def *count = imageblockWords(offsetof(shader::Imageblock, groupCount), 2);
+                return nir_vec3(&b, nir_channel(&b, count, 0), nir_channel(&b, count, 1), nir_imm_int(&b, 1));
+            }
             if (is("render_target_array_index")) return imageblockWords(offsetof(shader::Imageblock, layer), 1);
         }
         if (nir_def *value = launchedGrid ? launched(kind) : nullptr) return value;
@@ -368,8 +375,15 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
             return nir_bcsel(&b, nir_ieq_imm(&b, nir_channel(&b, threads, 0), 0), whole, threads);
         }
         if (is("threads_per_threadgroup")) return sizeHere();
-        if (is("stage_in_grid_origin")) return grid(offsetof(shader::Grid, origin));
-        if (is("stage_in_grid_size")) return grid(offsetof(shader::Grid, size));
+        if (is("stage_in_grid_origin") || is("stage_in_grid_size")) {
+            stage.arguments.readsGrid = 1;
+            const uint32_t offset = stage.arguments.gridOffset();
+            nir_def *pointer = nir_pack_64_2x32(&b, recordWords(offset + offsetof(shader::Grid, regionAddress), 2));
+            nir_def *direct = nir_iadd_imm(&b, recordAddress(&b, entry.stage), offset + offsetof(shader::Grid, origin));
+            nir_def *region = nir_bcsel(&b, nir_ieq_imm(&b, pointer, 0), direct, pointer);
+            if (is("stage_in_grid_size")) region = nir_iadd_imm(&b, region, 3 * sizeof(uint32_t));
+            return nir_load_global(&b, 3, 32, region, .align_mul = 4);
+        }
         if (is("simdgroup_index_in_threadgroup")) return nir_udiv(&b, systemValue("thread_index_in_threadgroup"), nir_load_subgroup_size(&b));
         if (is("simdgroups_per_threadgroup")) return groupsIn(&b, sizeHere(), nir_load_subgroup_size(&b));
         if (is("dispatch_simdgroups_per_threadgroup")) return groupsIn(&b, nir_load_workgroup_size(&b), nir_load_subgroup_size(&b));
@@ -437,7 +451,8 @@ std::optional<unsigned> Translator::varying(const Item &item) {
 }
 
 nir_deref_instr *Translator::imageblockPixel(llvm::Type *t) {
-    nir_def *place = pixelAddress(nir_f2u32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2)));
+    nir_def *sample = key.samples > 1 ? nir_load_sample_id(&b) : nullptr;
+    nir_def *place = pixelAddress(nir_f2u32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2)), sample);
     return nir_build_deref_cast(&b, place, nir_var_mem_global, type(t), layout.getTypeAllocSize(t));
 }
 

@@ -51,7 +51,8 @@ struct CompileKey {
     uint8_t tile;                  // compute: the function runs over the tiles of a render pass, see Imageblock
     uint8_t srgbColors;            // tile: the colour attachments whose descriptors leave sRGB's curve to the function
     uint8_t turns;                 // fragment: a pass may store its rows from the last to the first, see Imageblock::turnedRows
-    uint8_t unused[4];
+    uint8_t signedColors;          // tile: AIR erases signedness from integer imageblock operations
+    uint8_t unused[3];
     uint32_t varyings[32];         // vertex, mesh: CompiledStage::varyings of the fragment function
 
     constexpr ColorCode colorCode(unsigned attachment) const { return ColorCode(colorCodes >> 2 * attachment & 3); }
@@ -96,6 +97,7 @@ struct Tensor {
 struct Grid {
     uint32_t threads[3];           // zero for a grid of whole threadgroups
     uint32_t origin[3], size[3];   // the stage-in region; a size of zero bounds nothing
+    uint32_t regionAddress[2];     // or a GPU pointer to six words, aligned to four bytes
 };
 
 // The memory of a tile. The hardware's own is out of a compute shader's reach, so a tile function runs between two parts of its render pass:
@@ -103,14 +105,18 @@ struct Grid {
 // for the whole pass in a buffer, a pixel after the other. A compute function's imageblock lies in threadgroup memory.
 struct Imageblock {
     uint64_t address;              // compute: the offset of threadgroup memory it starts at
-    uint32_t bytes;                // of a pixel, in a render pass
+    uint32_t bytes;                // of a sample, in a render pass
     uint32_t pitch;                // render pass: pixels in a row of the buffer, whole tiles
     uint32_t size[2];              // of a tile, or the one that the compute encoder was told
     uint32_t target[2];            // tile: the pixels that the attachments have
     uint32_t firstTile[2];         // tile
-    uint32_t layer;                // tile
+    uint32_t layer;                // tile: this layer. Fragment: last valid layer
     uint32_t colors[8];            // tile: the heap slot of each attachment
     uint32_t turnedRows;           // fragment: the rows of attachments that lie from the last to the first, or zero for those that do not
+    uint64_t sampleBase;           // tile MSAA: colors[] are byte offsets from this strip's start
+    uint32_t samplePitch;          // samples per strip row
+    uint32_t groupCount[2];        // of the entire pass, including for a partial dispatch
+    uint32_t layerStride;          // bytes per layer of explicit imageblock data, zero for a single layer
 };
 
 // Object and mesh functions run as compute shaders ahead of the render pass that draws what they make. A mesh threadgroup writes its
@@ -251,6 +257,10 @@ constexpr uint32_t recordAddressOffset(Stage stage) { return stage == Stage::Fra
 constexpr uint32_t poolTextureBit = 1u << 31, poolTextureShift = 4, poolTextureStride = 1u << poolTextureShift;
 constexpr uint32_t poolTextureID(uint32_t slot) { return poolTextureBit | (slot >> poolTextureShift); }
 constexpr uint32_t heapSlotBytes = 64;
+// Integer reads do not send a sampler to the GPU. Keep each clamp-to-edge
+// axis above the descriptor index so argument buffers carry it too.
+constexpr uint32_t samplerSlotMask = (1u << 28) - 1;
+constexpr uint32_t samplerEdge(unsigned axis) { return 1u << (28 + axis); }
 constexpr uint32_t writableSlot(uint32_t texture, uint32_t level = 0) { return texture + 1 + level; }
 
 constexpr uint8_t filterCubic = 2;                     // VK_FILTER_CUBIC_EXT does not fit

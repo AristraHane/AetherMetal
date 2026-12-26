@@ -338,3 +338,46 @@ T(m4_fill) {
     SAY(@"byte pattern, level 1, two slices, partial rectangle, 65536 texels");
     return GT_PASS;
 }
+
+T(m4_allocator) {
+    Test4 t = start4();
+    MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
+    d.computeFunctionDescriptor = fn4(@"basic", @"copy");
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline = [t.compiler newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&error];
+    NEED(pipeline, @"allocator pipeline %@", error);
+    enum { B = 3, Dispatches = 97, Words = 16, Count = B * Dispatches * Words };
+    id<MTLBuffer> src = gt_buf(NULL, Count * 4), dst = gt_buf(NULL, Count * 4);
+    id<MTL4CommandBuffer> buffers[B] = {t.buffer, [gDev newCommandBuffer], [gDev newCommandBuffer]};
+    uint64_t first = 0;
+    for (int round = 0; round < 3; ++round) {
+        uint32_t *in = src.contents, *out = dst.contents;
+        for (int i = 0; i < Count; ++i) { in[i] = round*Count + i; out[i] = 0; }
+        if (!round) begin4(&t, @[src, dst]);
+        else [t.allocator reset];
+        // Record every buffer before committing any one of them. All records
+        // must retain distinct addresses until the corresponding GPU work ends.
+        for (int i = 0; i < B; ++i) {
+            if (i || round) [buffers[i] beginCommandBufferWithAllocator:t.allocator];
+            id<MTL4ComputeCommandEncoder> e = [buffers[i] computeCommandEncoder];
+            [e setComputePipelineState:pipeline];
+            [e setArgumentTable:t.table];
+            for (int j = 0; j < Dispatches; ++j) {
+                uint32_t offset = (i*Dispatches+j)*Words*4;
+                [t.table setAddress:src.gpuAddress+offset atIndex:0];
+                [t.table setAddress:dst.gpuAddress+offset atIndex:1];
+                [e dispatchThreads:MTLSizeMake(Words,1,1) threadsPerThreadgroup:MTLSizeMake(Words,1,1)];
+            }
+            [e endEncoding];
+            [buffers[i] endCommandBuffer];
+        }
+        uint64_t size = [t.allocator allocatedSize];
+        if (!round) first = size;
+        NEED(size && (!gTry || size == first), @"allocator size %llu first %llu", size, first);
+        for (int i = 0; i < B; ++i) run4(t.queue, buffers[i]);
+        for (int i = 0; i < Count; ++i)
+            NEED(out[i] == in[i]+1, @"allocator round %d word %d got %u expected %u", round, i, out[i], in[i]+1);
+    }
+    SAY(@"three buffers, two resets, %llu bytes, %d dispatches", first, 3*B*Dispatches);
+    return GT_PASS;
+}

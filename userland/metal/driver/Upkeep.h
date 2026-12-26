@@ -2,6 +2,7 @@
 #pragma once
 #import "Memory.h"
 
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -11,7 +12,25 @@ NS_ASSUME_NONNULL_BEGIN
 struct ArgumentBlock {
     adreno::Allocation memory;
     VkBuffer buffer;
+    bool borrowed = false;                              // returned to an allocator by reset, not by GPU completion
     bool isOfGpu() const { return memory.memory; }
+};
+
+// Metal 4 allocators own the GPU blocks used for argument records. Lease a
+// whole block at a time so encoding a dispatch needs no shared lock.
+class ArgumentHeap {
+public:
+    ~ArgumentHeap();
+    ArgumentBlock lease(adreno::Device *gpu, size_t bytes);
+    uint64_t allocatedSize();
+    void reset();
+
+private:
+    std::mutex _lock;
+    adreno::Device *_Nullable _gpu = nullptr;
+    std::vector<ArgumentBlock> _blocks;
+    size_t _next = 0;
+    uint64_t _bytes = 0;
 };
 
 struct Slice {
@@ -28,6 +47,11 @@ public:
     ~Upkeep() { release(); }
     Upkeep(const Upkeep &) = delete;
     void begin(AdrenoDevice *device) { _device = device; }   // before anything else
+
+    void useHeap(ArgumentHeap &heap, id owner) {
+        _heap = &heap;
+        retain(owner);                                 // follows the blocks through absorb() until GPU completion
+    }
 
     void retain(AdrenoResource *_Nullable resource) { if (resource) retain(resource, resource->_retainer); }
     void retain(id object, std::atomic<uint64_t> &retainer) {
@@ -51,6 +75,7 @@ private:
     static uint64_t nextSerial();
 
     AdrenoDevice *__unsafe_unretained _Nullable _device = nil;
+    ArgumentHeap *_Nullable _heap = nullptr;
     uint64_t _serial;
     std::vector<id> _objects;
     std::vector<ArgumentBlock> _blocks;

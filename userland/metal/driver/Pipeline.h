@@ -113,6 +113,7 @@ struct MeshStage {
     MTL4PipelineStageDynamicLinkingDescriptor *_Nullable _linking4;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
+    uint8_t _samples;
     uint8_t _usedColors, _writtenColors;               // the colour attachments it reads or writes
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device

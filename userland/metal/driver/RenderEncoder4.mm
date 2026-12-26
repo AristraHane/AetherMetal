@@ -9,6 +9,7 @@
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value;
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode;
 - (BOOL)isMemorylessRender;
+- (void)dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region;
 - (void)dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region withRenderTargetArrayIndex:(uint32_t)index;
 @end
 
@@ -353,7 +354,8 @@ struct Binding {
     [_encoder dispatchThreadsPerTile:threads];
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region {
-    [self dispatchThreadsPerTile:threads inRegion:region withRenderTargetArrayIndex:0];
+    [self prepare:MTLRenderStageTile];
+    [_encoder dispatchThreadsPerTile:threads inRegion:region];
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region withRenderTargetArrayIndex:(uint32_t)index {
     [self prepare:MTLRenderStageTile];

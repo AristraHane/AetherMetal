@@ -15,4 +15,9 @@ struct SampleRows {
     uint32_t samples, greatest;
 };
 
+struct TileRows {
+    uint64_t address;                                  // the first sample in this strip
+    uint32_t origin[2], pitch, samples, slot;           // pitch in samples
+};
+
 }  // namespace adreno

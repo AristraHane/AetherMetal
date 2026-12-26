@@ -133,14 +133,31 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
     for (uint32_t i = 0; i < _colors; i++)
         if (_color[i].texture && _color[i].resolveTurned != _turned) return @"colour attachments of which some are upside down";
 
+    if (descriptor.renderTargetArrayLength > 2048 || descriptor.renderTargetWidth > 16384 || descriptor.renderTargetHeight > 16384 ||
+        descriptor.tileWidth > shader::mostThreads || descriptor.tileHeight > shader::mostThreads ||
+        descriptor.imageblockSampleLength > UINT32_MAX) return @"render pass dimensions outside device limits";
+    _layers = uint32_t(std::max<NSUInteger>(descriptor.renderTargetArrayLength, 1));
+    auto hasLayers = [&](const TextureShape &shape, NSUInteger level, NSUInteger start) {
+        if (level >= shape.levels) return false;
+        const NSUInteger count = shape.type == MTLTextureType3D ? shape.sizeOfLevel(level).depth : shape.slices();
+        return start <= count && _layers <= count - start;
+    };
     NSUInteger width = NSUIntegerMax, height = NSUIntegerMax, samples = 0;
+    bool valid = true;
     forEachAttachment([&](const Attachment &one) {
         if (!one.texture) return;
-        const MTLSize size = one.texture->_shape.sizeOfLevel(one.level);
+        const TextureShape &shape = one.texture->_shape;
+        if (!hasLayers(shape, one.level, one.slice) || (samples && samples != shape.samples) ||
+            (resolves(one.store) && one.resolveTexture && !hasLayers(one.resolveTexture->_shape, one.resolveLevel, one.resolveSlice))) {
+            valid = false;
+            return;
+        }
+        const MTLSize size = shape.sizeOfLevel(one.level);
         width = std::min(width, size.width);
         height = std::min(height, size.height);
-        samples = one.texture->_shape.samples;
+        samples = shape.samples;
     });
+    if (!valid) return @"incompatible attachment levels, layers or sample counts";
     // The GPU hangs in the first draw with them.
     if (_depth.texture && _stencil.texture && _depth.texture->_format == VK_FORMAT_D16_UNORM) return @"Depth16Unorm with a stencil attachment";
     _accumulateVisibility = descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate;
@@ -150,7 +167,6 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
     _width = uint32_t(descriptor.renderTargetWidth ? std::min(width, descriptor.renderTargetWidth) : width);
     _height = uint32_t(descriptor.renderTargetHeight ? std::min(height, descriptor.renderTargetHeight) : height);
     if (_turned && _height != height) return @"upside down colour attachments that are higher than the pass";
-    _layers = uint32_t(std::max<NSUInteger>(descriptor.renderTargetArrayLength, 1));
     _samples = VkSampleCountFlagBits(std::max<NSUInteger>(attached ? samples : descriptor.defaultRasterSampleCount, 1));
     _visibility = (AdrenoBuffer *)descriptor.visibilityResultBuffer;
     if (!std::has_single_bit(uint32_t(_samples)) || uint32_t(_samples) > std::size(_positions)) return @"unsupported sample count";
@@ -400,7 +416,12 @@ AdrenoBuffer *RenderPass::imageblock(AdrenoDevice *device, uint32_t bytes) {
     if (!_imageblock) {
         _blockBytes = std::max(_blockBytes, bytes);
         const NSUInteger rows = (_height + _tile[1] - 1) / _tile[1] * _tile[1];
-        _imageblock = (AdrenoBuffer *)[device newBufferWithLength:std::max<NSUInteger>(NSUInteger(imageblockPitch()) * rows * _blockBytes, 16)
+        const NSUInteger cells = NSUInteger(imageblockPitch()) * rows * samples();
+        if (!cells || _blockBytes > device.maxBufferLength / _layers / cells) return nil;
+        // maxBufferLength is at most 4 GiB. A stride between two layers therefore fits in 32 bits.
+        const NSUInteger stride = cells * _blockBytes;
+        _layerStride = _layers > 1 ? uint32_t(stride) : 0;
+        _imageblock = (AdrenoBuffer *)[device newBufferWithLength:std::max<NSUInteger>(stride * _layers, 16)
                                                           options:MTLResourceStorageModePrivate];
     }
     return bytes <= _blockBytes ? _imageblock : nil;

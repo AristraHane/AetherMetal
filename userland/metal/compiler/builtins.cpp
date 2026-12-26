@@ -401,7 +401,11 @@ Value fenceTexture(const Call &c) {
 }
 
 Value samples(const Call &c) { return {c.t.fit(nir_imm_int(c.b(), std::max<unsigned>(c.t.key.samples, 1)), c.call.getType())}; }
-Value one(const Call &c) { return {c.t.fit(nir_imm_int(c.b(), 1), c.call.getType())}; }
+// Turnip keeps one colour entry per sample instead of compressing groups of equal samples.
+Value colorCoverage(const Call &c) {
+    nir_def *bit = nir_ishl(c.b(), nir_imm_int(c.b(), 1), nir_u2u32(c.b(), c.def(1)));
+    return {c.t.fit(bit, c.call.getType())};
+}
 
 // atomic.<global|local>.<operation>[.<sign>].<type>
 Value atomic(const Call &c) {
@@ -645,7 +649,8 @@ const std::unordered_map<std::string_view, Emit> &table() {
         // imageblocks
         {"load.implicit_imageblock", loadImageblock}, {"store.implicit_imageblock", storeImageblock}, {"store.implicit_imageblock.mask", storeImageblock}, {"imageblock_data", imageblockData},
         {"get_imageblock_width", imageblockSize}, {"get_imageblock_height", imageblockSize},
-        {"get_imageblock_samples", samples}, {"get_imageblock_num_colors", one}, {"get_color_coverage_mask", one},
+        {"get_imageblock_samples", samples}, {"get_imageblock_num_colors", samples}, {"get_color_coverage_mask", colorCoverage},
+        {"store.imageblock.mask", storeExplicitMask},
 
         // function pointers
         {"get_function_pointer_visible_function_table", functionPointer}, {"is_null_visible_function_table", isZero}, {"get_null_visible_function_table", zeroOf},
@@ -680,6 +685,10 @@ Value interpolate(const Call &c) {
 }
 
 constexpr std::pair<const char *, Emit> prefixes[] = {
+    {"init_strided_private_tensor.", emitInlineTensor}, {"slice_private_tensor_", emitInlineTensor},
+    {"get_extent_private_tensor.", emitInlineTensor}, {"get_stride_private_tensor.", emitInlineTensor},
+    {"get_stride_bytes_private_tensor.", emitInlineTensor}, {"get_data_pointer_private_tensor.", emitInlineTensor},
+    {"get_rank_private_tensor", emitInlineTensor}, {"is_null_private_tensor", emitInlineTensor},
     {"get_extent_global_tensor.", emitTensor}, {"get_stride_global_tensor.", emitTensor}, {"get_stride_bytes_global_tensor.", emitTensor},
     {"get_data_pointer_global_tensor.", emitTensor}, {"get_rank_global_tensor", emitTensor}, {"get_unique_identifier_global_tensor", emitTensor},
     {"interpolate_", interpolate},

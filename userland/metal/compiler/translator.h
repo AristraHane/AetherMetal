@@ -112,9 +112,9 @@ public:
     // imageblock.cpp
     nir_def *imageblockWords(uint32_t member, unsigned words);
     nir_def *turnedRows() { return imageblockWords(offsetof(shader::Imageblock, turnedRows), 1); }     // see CompileKey::turns
-    nir_def *pixelAddress(nir_def *position);          // in the tile, of what the application laid out
-    Value loadColor(unsigned attachment, nir_def *position, llvm::Type *, bool isSigned);
-    void storeColor(unsigned attachment, nir_def *position, nir_def *texel, llvm::Type *, bool isSigned);
+    nir_def *pixelAddress(nir_def *position, nir_def *sample = nullptr);          // in the tile, of what the application laid out
+    Value loadColor(unsigned attachment, nir_def *position, nir_def *sample, llvm::Type *, bool isSigned);
+    void storeColor(unsigned attachment, nir_def *position, nir_def *sample, nir_def *texel, llvm::Type *, bool isSigned);
 
     nir_def *asVarying(const Item &, nir_def *, bool isFloat);             // 32 bits wide
     void setMesh(llvm::StringRef what, llvm::ArrayRef<nir_def *> operands); // mesh.cpp: of the mesh, or of the grid to launch

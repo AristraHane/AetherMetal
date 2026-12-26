@@ -29,6 +29,7 @@ nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const ll
 Value emitTexture(const Call &);
 
 // imageblock.cpp
+Value storeExplicitMask(const Call &);
 Value loadImageblock(const Call &);
 Value storeImageblock(const Call &);
 Value imageblockData(const Call &);
@@ -37,6 +38,10 @@ Value writeSlice(const Call &);
 
 // tensor.cpp: a tensor argument and its shape, strides and element pointers
 Value emitTensor(const Call &);
+Value emitInlineTensor(const Call &);
+// A private descriptor holds a base, element width, rank, null flag, extents and strides.
+constexpr unsigned inlineTensorWords = 4 + 2 * 16;
+bool tensorSizeFunction(const llvm::Function &);
 
 // matrices.cpp: air.simdgroup_matrix_*
 Value emitMatrix(const Call &);

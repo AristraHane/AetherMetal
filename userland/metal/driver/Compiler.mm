@@ -97,6 +97,7 @@ shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor) {
         const MTLPixelFormat pixelFormat = descriptor.colorAttachments[i].pixelFormat;
         if (pixelFormat == MTLPixelFormatBGR10_XR) key.colorCodes |= unsigned(shader::ColorCode::Coded) << 2 * i;
         if (format::isSRGB(pixelFormat)) key.srgbColors |= 1u << i;
+        if (pixelFormat != MTLPixelFormatInvalid && format::info(pixelFormat).values == format::Values::Signed) key.signedColors |= 1u << i;
     }
     return key;
 }

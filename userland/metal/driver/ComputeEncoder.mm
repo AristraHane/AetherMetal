@@ -114,6 +114,21 @@
     const uint32_t size[] = {uint32_t(region.size.width), uint32_t(region.size.height), uint32_t(region.size.depth)};
     std::ranges::copy(origin, _grid.origin);
     std::ranges::copy(size, _grid.size);
+    _grid.regionAddress[0] = _grid.regionAddress[1] = 0;
+    _arguments.rewrite();
+}
+
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    auto *region = (AdrenoBuffer *)buffer;
+    static_assert(sizeof(MTLStageInRegionIndirectArguments) == sizeof _grid.origin + sizeof _grid.size);
+    if (!region || buffer.device != _device || offset % 4 || offset > buffer.length ||
+        buffer.length - offset < sizeof(MTLStageInRegionIndirectArguments))
+        return [_owner fail:@"invalid indirect stage-in region"];
+    _owner->_upkeep.retain(region);
+    [self reach:region->_memory written:false];
+    // Earlier GPU work can still be computing the region when we encode it.
+    const uint64_t pointer = region->_address + offset;
+    memcpy(_grid.regionAddress, &pointer, sizeof pointer);
     _arguments.rewrite();
 }
 
@@ -473,7 +488,6 @@
 - (void)insertSplit {}
 - (void)setThreadgroupPackingDisabled:(BOOL)disabled {}
 
-REFUSED(setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset)
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
 
 // The stride of a stage-in buffer is compiled into the function.

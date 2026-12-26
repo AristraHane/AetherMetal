@@ -122,6 +122,7 @@ static id<MTLRenderPipelineState> tilePipe(NSString *f, MTLPixelFormat pf, BOOL 
     NEED(p, @"tile pipeline %@: %@", f, e.localizedDescription);
     return p;
 }
+#include "tile_ms.inc"
 T(tile_shader) {
     gt_family(MTLGPUFamilyApple4, @"tile shaders");
     id<MTLRenderPipelineState> k = tilePipe(@"tile_implicit", RGBA8, YES), c = gt_rps(gt_rpd(@"tile", @"vs_rect", @"fs_color", RGBA8));
@@ -951,6 +952,9 @@ const GTest gt_new[] = {{"tile.programmable_blending", framebuffer_fetch},
                         {"tile.memoryless_gbuffer", memoryless},
                         {"tile.raster_order_groups", raster_order},
                         {"tile.shader", tile_shader},
+                        {"tile.multisample", tile_multisample},
+                        {"tile.ms_cells", tile_ms_cells},
+                        {"tile.ms_planes", tile_ms_planes},
                         {"tile.group_memory", tile_memory},
                         {"tile.imageblock", imageblock},
                         {"tile.imageblock_kernel", imageblock_kernel},
@@ -965,6 +969,7 @@ const GTest gt_new[] = {{"tile.programmable_blending", framebuffer_fetch},
                         {"ray.boxes", ray_boxes},
                         {"ray.fragment", ray_render},
                         {"metal4.compute", m4_compute},
+                        {"metal4.allocator", m4_allocator},
                         {"metal4.render", m4_render},
                         {"metal4.indirect", m4_indirect},
                         {"metal4.depth", m4_depth},
@@ -973,6 +978,7 @@ const GTest gt_new[] = {{"tile.programmable_blending", framebuffer_fetch},
                         {"metal4.resume", m4_resume},
                         {"metal4.mesh", m4_mesh},
                         {"metal4.tile", m4_tile},
+                        {"metal4.tile_ms", m4_tile_ms},
                         {"metal4.compiler", m4_compiler},
                         {"metal4.specialize", m4_specialize},
                         {"metal4.fill", m4_fill},
@@ -981,7 +987,9 @@ const GTest gt_new[] = {{"tile.programmable_blending", framebuffer_fetch},
                         {"metal4.archive", m4_archive},
                         {"metal4.binary_archive", m4_binary_archive},
                         {"metal4.msltensor", m4_msltensor},
+                        {"metal4.inline_tensor", m4_inline_tensor},
                         {"metal4.ml", m4_ml},
+                        {"metal4.networks", m4_networks},
                         {"metal4.tensor", m4_tensor},
 #if TARGET_OS_IOS
                         {"metal4.drawable", m4_drawable},

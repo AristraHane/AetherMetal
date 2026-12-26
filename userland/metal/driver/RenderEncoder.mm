@@ -6,6 +6,7 @@
 #import "Heap.h"
 #import "IndirectCommands.h"
 
+#include "../backend/sample_rows.h"
 #include <algorithm>
 #include <memory>
 #include <objc/runtime.h>
@@ -614,6 +615,8 @@ STAGE(Fragment, _fragment)
     [self use:buffer->_memory by:unit written:true];
     block.address = buffer->_address;
     block.bytes = _pass->imageblockBytes();
+    block.layerStride = _pass->imageblockLayerStride();
+    if (unit == UnitFragment) block.layer = _pass->layers() - 1;
     return true;
 }
 
@@ -1163,67 +1166,171 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
 - (void)recordTile:(AdrenoTilePipeline *)pipeline
            threads:(MTLSize)threads
             region:(MTLRegion)region
-             layer:(NSUInteger)layer __attribute__((objc_direct)) {
+             layer:(uint32_t)layer
+           scratch:(AdrenoBuffer *__strong &)scratch __attribute__((objc_direct)) {
     Hazards &hazards = _owner->_hazards;
     VkCommandBuffer commands = _owner.commands;
     const StageInterface &stage = pipeline->_tile;
     const shader::Arguments &used = stage.arguments;
     const uint32_t width = _pass->tileWidth(), height = _pass->tileHeight();
 
-    shader::Imageblock block = {
-        .firstTile = {uint32_t(region.origin.x / width), uint32_t(region.origin.y / height)},
-        .layer = uint32_t(layer),
-    };
+    shader::Imageblock block = {.layer = layer};
     if (used.imageblock && ![self describeImageblock:block for:stage by:UnitCompute]) return;
     Copies copies;
     _tile.forEachCopy(used, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { copies.add(texture, written); });
-    for (unsigned i = 0; i < 8; i++) {
-        AdrenoTexture *texture = _pass->color(i).texture;
-        if (!(pipeline->_usedColors >> i & 1) || !texture) continue;
+    const uint32_t samples = _pass->samples();
+    const bool ms = samples > 1 && pipeline->_usedColors;
+    // A region selects every tile it intersects. Grid coordinates and counts still refer to the whole pass.
+    const uint32_t left = uint32_t(region.origin.x / width), top = uint32_t(region.origin.y / height);
+    const uint32_t columns = uint32_t((region.origin.x + region.size.width + width - 1) / width) - left;
+    const uint32_t rows = uint32_t((region.origin.y + region.size.height + height - 1) / height) - top;
+    block.groupCount[0] = (_pass->width() + width - 1) / width;
+    block.groupCount[1] = (_pass->height() + height - 1) / height;
+    uint32_t stripColumns = columns, stripRows = rows;
+    uint64_t planeBytes = 0;
+    if (ms) {
+        // Limit the staging allocation even when a wide MRT row alone would exceed the budget.
+        const uint64_t tileBytes = uint64_t(width) * height * samples * 16;
+        const unsigned planes = std::popcount(pipeline->_usedColors);
+        const uint32_t tiles = uint32_t((16u << 20) / (tileBytes * planes));
+        if (!tiles || !adreno::canConvert(_device->_gpu))
+            return [_owner failWithoutMemoryFor:@"multisample tile conversion"];
+        stripColumns = std::min(columns, tiles);
+        stripRows = std::min(rows, tiles / stripColumns);
+        block.samplePitch = samples * stripColumns * width;
+        planeBytes = stripRows * stripColumns * tileBytes;
+        if (!scratch) {
+            scratch = [[AdrenoBuffer alloc] initWithDevice:_device length:planeBytes * planes options:MTLResourceStorageModePrivate];
+            if (!scratch) return [_owner failWithoutMemoryFor:@"multisample tile samples"];
+            _upkeep->retain(scratch);
+        }
+        block.sampleBase = scratch->_address;
+    }
+
+    struct Color {
+        AdrenoTexture *__unsafe_unretained texture;
+        VkImageView view;
+        VkPipeline restore;
+        adreno::Conversion read;
+        uint32_t slot;
+        uint64_t record;
+    } colors[8] = {};
+    unsigned planes = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto &color = _pass->color(i);
+        if (!(pipeline->_usedColors >> i & 1)) continue;
+        auto *texture = color.texture;
+        if (!texture) return [_owner fail:@"tile function accesses a missing attachment"];
         if (![texture findMemory]) return [_owner failWithoutMemoryFor:@"a memoryless texture"];
         _upkeep->retain(texture);
         if (texture->_copied) copies.add(texture, pipeline->_writtenColors >> i & 1);
-        block.colors[i] = [texture tileSlotOfLevel:_pass->color(i).level slice:_pass->color(i).slice + layer];
-        if (!block.colors[i]) return [_owner fail:@"an attachment's pixel format in a tile function"];
+        if (!ms) {
+            block.colors[i] = [texture tileSlotOfLevel:color.level slice:color.slice + layer];
+            if (!block.colors[i]) return [_owner fail:@"an attachment's pixel format in a tile function"];
+            continue;
+        }
+        Color &out = colors[i];
+        block.colors[i] = uint32_t(planes++ * planeBytes);
+        out.texture = texture;
+        out.slot = [texture sampleSlotOfLevel:color.level slice:color.slice + layer aspect:VK_IMAGE_ASPECT_COLOR_BIT];
+        if (!out.slot) return [_owner fail:@"no sampled view of a multisample tile attachment"];
+        const auto values = format::info(texture->_shape.pixelFormat).values;
+        out.read = values == format::Values::Float ? adreno::Conversion::TileFloat :
+                   values == format::Values::Unsigned ? adreno::Conversion::TileUInt : adreno::Conversion::TileInt;
+        if (pipeline->_writtenColors >> i & 1) {
+            out.view = [texture attachmentViewOfLevel:color.level slice:color.slice + layer layers:1];
+            out.restore = adreno::tileRestore(_device->_gpu, texture->_format, samples, out.read);
+            if (!out.view || !out.restore) return [_owner failWithoutMemoryFor:@"tile sample restore pipeline"];
+        }
     }
     copies.refresh(commands, hazards);
-    hazards.beginScope();
-    hazards.access(_part->accesses);                   // of what is resident, and the imageblock
-    _tile.forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
-        hazards.access(memory, bit(UnitCompute), written ? bit(UnitCompute) : 0);
-    });
-    for (unsigned i = 0; i < 8; i++)
-        if (block.colors[i])
-            hazards.access(_pass->color(i).texture->_memory, bit(UnitCompute), pipeline->_writtenColors >> i & 1 ? bit(UnitCompute) : 0);
-    ::record(commands, hazards.take());
-
     const uint32_t size[] = {uint32_t(threads.width), uint32_t(threads.height), uint32_t(threads.depth)};
     const uint32_t declared = (pipeline->_threadgroupBytes + 15) & ~15u;
-    const adreno::Dispatch dispatch = {
-        .threadsPerThreadgroup = {size[0], size[1], size[2]},
-        .threadgroups = {uint32_t((region.size.width + width - 1) / width), uint32_t((region.size.height + height - 1) / height), 1},
-        .threadgroupBytes = declared + _tile.threadgroupBytes(used),
+    const shader::Grid grid = {.threads = {block.groupCount[0] * size[0], block.groupCount[1] * size[1], size[2]}};
+    auto strip = [&](uint32_t column, uint32_t row) {
+        const uint32_t span = std::min(columns - column, stripColumns), count = std::min(rows - row, stripRows);
+        block.firstTile[0] = left + column;
+        block.firstTile[1] = top + row;
+        const uint32_t x = block.firstTile[0] * width, y = block.firstTile[1] * height;
+        const VkRect2D rect = {{int32_t(x), int32_t(y)},
+                               {std::min(span * width, _pass->width() - x), std::min(count * height, _pass->height() - y)}};
+        if (ms) {
+            hazards.beginScope();
+            hazards.access(scratch->_memory, 0, bit(UnitCompute));
+            for (const auto &one : colors)
+                if (one.texture) hazards.access(one.texture->_memory, bit(UnitCompute), 0);
+            ::record(commands, hazards.take());
+            for (unsigned i = 0; i < 8; ++i) {
+                Color &one = colors[i];
+                if (!one.texture) continue;
+                const adreno::TileRows in = {block.sampleBase + block.colors[i], {x, y}, block.samplePitch, samples, one.slot};
+                one.record = _upkeep->copy(&in, sizeof in).address;
+                adreno::convert(_device->_gpu, commands, one.read, one.record, span * width * samples, count * height);
+            }
+        }
+
+        hazards.beginScope();
+        hazards.access(_part->accesses);
+        _tile.forEachMemory(used, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
+            hazards.access(memory, bit(UnitCompute), written ? bit(UnitCompute) : 0);
+        });
+        if (ms) hazards.access(scratch->_memory, bit(UnitCompute), bit(UnitCompute));
+        else for (unsigned i = 0; i < 8; ++i)
+            if (block.colors[i])
+                hazards.access(_pass->color(i).texture->_memory, bit(UnitCompute), pipeline->_writtenColors >> i & 1 ? bit(UnitCompute) : 0);
+        ::record(commands, hazards.take());
+        const adreno::Dispatch dispatch = {
+            .threadsPerThreadgroup = {size[0], size[1], size[2]},
+            .threadgroups = {span, count, 1},
+            .threadgroupBytes = declared + _tile.threadgroupBytes(used),
+        };
+        const uint64_t address = _tile.write(*_upkeep, stage, &grid, declared, nullptr, 0, &block);
+        vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->_pipeline);
+        vkCmdPushConstants(commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
+                           sizeof address, &address);
+        adreno::dispatch(commands, dispatch);
+
+        if (ms && pipeline->_writtenColors) {
+            hazards.beginScope();
+            hazards.access(scratch->_memory, bit(UnitFragment), 0);
+            for (auto &one : colors)
+                if (one.restore) hazards.access(one.texture->_memory, bit(UnitAttachment), bit(UnitAttachment));
+            ::record(commands, hazards.take());
+            for (const auto &one : colors)
+                if (one.restore) adreno::restoreTile(_device->_gpu, commands, one.restore, one.view, rect, one.record);
+        }
     };
-    const shader::Grid grid = {.threads = {dispatch.threadgroups[0] * size[0], dispatch.threadgroups[1] * size[1], size[2]}};
-    const uint64_t address = _tile.write(*_upkeep, stage, &grid, declared, nullptr, 0, &block);
-    [_programCapture recordPipeline:pipeline->_pipeline computeType:@"tile"];
-    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->_pipeline);
-    vkCmdPushConstants(commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute), sizeof address,
-                       &address);
-    adreno::dispatch(commands, dispatch);
+    for (uint32_t row = 0; row < rows; row += stripRows)
+        for (uint32_t column = 0; column < columns; column += stripColumns) strip(column, row);
     copies.writeBack(commands, hazards);
 }
 
-- (void)dispatchTileThreads:(MTLSize)threads region:(MTLRegion)region layer:(NSUInteger)layer __attribute__((objc_direct)) {
+- (void)dispatchTileThreads:(MTLSize)threads region:(MTLRegion)region layers:(NSRange)layers __attribute__((objc_direct)) {
     if (!_tilePipeline) return [_owner fail:@"a tile dispatch without a tile pipeline"];
     if (!_ownPass) return [_owner fail:@"a tile dispatch in a parallel encoder"];
+    if (_tilePipeline->_samples != _pass->samples()) return [_owner fail:@"tile pipeline and pass sample counts differ"];
+    if (!threads.width || !threads.height || threads.depth != 1 ||
+        threads.width > _pass->tileWidth() || threads.height > _pass->tileHeight() ||
+        (_tilePipeline.threadgroupSizeMatchesTileSize &&
+         (threads.width != _pass->tileWidth() || threads.height != _pass->tileHeight())))
+        return [_owner fail:@"invalid tile threadgroup dimensions"];
+    if (layers.location >= _pass->layers() || layers.length > _pass->layers() - layers.location ||
+        region.origin.z || region.size.depth != 1 || region.origin.x > _pass->width() || region.origin.y > _pass->height() ||
+        region.size.width > _pass->width() - region.origin.x || region.size.height > _pass->height() - region.origin.y)
+        return [_owner fail:@"a tile dispatch outside the render pass"];
+    if (!region.size.width || !region.size.height) return;
     if (_mappingEnabled && ![self mapOutputsFor:nil]) return;
     AdrenoTilePipeline *fitting = [_tilePipeline pipelineForCodedTextures:_tile.coded(_tilePipeline->_tile.arguments) in:_owner];
     fitting = [fitting pipelineForThreadgroup:threads in:_owner];
     if (!fitting) return;
 
     _part->usedColors |= fitting->_usedColors;         // or the pass would leave them out
-    [self splitPass:^{ [self recordTile:fitting threads:threads region:region layer:layer]; }];
+    [_programCapture recordPipeline:fitting->_pipeline computeType:@"tile"];
+    [self splitPass:^{
+        AdrenoBuffer *scratch = nil;
+        for (NSUInteger i = layers.location; i < NSMaxRange(layers) && !self->_owner->_failure; ++i)
+            [self recordTile:fitting threads:threads region:region layer:uint32_t(i) scratch:scratch];
+    }];
 }
 
 // Metal 4 can order object and mesh work after fragments in the same pass. This GPU launches those functions ahead of rendering,
@@ -1261,11 +1368,13 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     if (!_owner->_failure && mode != MTLVisibilityResultModeDisabled) [self beginQuery:mode offset:offset continuation:YES];
 }
 - (void)dispatchThreadsPerTile:(MTLSize)threads {
-    [self dispatchTileThreads:threads region:MTLRegionMake2D(0, 0, _pass->width(), _pass->height()) layer:0];
+    [self dispatchTileThreads:threads region:MTLRegionMake2D(0, 0, _pass->width(), _pass->height()) layers:NSMakeRange(0, _pass->layers())];
 }
-- (void)dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region { [self dispatchTileThreads:threads region:region layer:0]; }
+- (void)dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region {
+    [self dispatchTileThreads:threads region:region layers:NSMakeRange(0, _pass->layers())];
+}
 - (void)dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region withRenderTargetArrayIndex:(uint32_t)index {
-    [self dispatchTileThreads:threads region:region layer:index];
+    [self dispatchTileThreads:threads region:region layers:NSMakeRange(index, 1)];
 }
 
 // ---- what draws reach without being given it

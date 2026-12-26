@@ -25,7 +25,7 @@ Upstream at v0.15.0 (commit `99d7077`), and this repository:
 | Metal 4 APIs | – | command queues, argument tables, compute and render passes, compiler and archives, timestamps, placement sparse resources, view pools, tensors and ML encoding |
 | Ray tracing | – | acceleration structures, intersection functions, ray queries, bounding boxes, refit, compaction |
 | Mesh shaders | – | object and mesh functions, indirect draws |
-| Tile shaders, imageblocks, raster order groups | programmable blending only | yes |
+| Tile shaders, imageblocks, raster order groups | programmable blending only | layered imageblocks and tile shading at 1×, 2×, 4× and 8× |
 | Function pointers, dynamic libraries, binary functions | – | yes |
 | Indirect command buffers | encoded by the CPU | encoded by the CPU or the GPU |
 | Sparse textures, timestamp counters, vertex amplification, programmable sample positions | – | yes |
@@ -38,8 +38,8 @@ Upstream at v0.15.0 (commit `99d7077`), and this repository:
 
 Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on a self-built XNU kernel:
 
-- **126 of 126 graphics tests passed** with the driver bundled in [`tests/app`](tests/app). No test failed or was skipped.
-- All 22 [Metal 4 tests](docs/TESTING.md#metal-4) passed, including pipeline specialisation, binary function archives, ray tracing after relocation, MSL tensors, a ReLU model and drawable presentation.
+- **134 of 134 graphics tests passed** with the driver bundled in [`tests/app`](tests/app). No test failed or was skipped.
+- All 26 [Metal 4 tests](docs/TESTING.md#metal-4) passed, including allocator reuse, specialised and stitched function archives, ray tracing after relocation, multisampled tile shading, inline tensors and three ML networks.
 - The [interface inventory](docs/TESTING.md#metal-4-interface-inventory) found 239 implementations and 39 inherited methods across 15 classes. It includes private selectors and does not measure full conformance.
 - **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)
 - The whole system runs on the driver: home screen, Control Center, Camera, Photos, Maps, Safari, video.
@@ -47,7 +47,7 @@ Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on 
 
 What it is **not**:
 
-- **Metal 4 coverage is partial.** [Current limits](docs/FEATURES.md#metal-4) include inline tensors, sub-byte alignment and conditional execution. The ML test covers one small model.
+- **Metal 4 coverage is partial.** [Current limits](docs/FEATURES.md#metal-4) include hardware performance sampling and conditional tile dispatch. ML tests cover three small networks with fixed shapes.
 - **Apple7 is the highest Apple family reported.** Lossy texture compression is unavailable. [8× MSAA](docs/FEATURES.md#8-msaa-on-adreno-840) works on tested formats up to 64 bits per pixel. RGBA32Float and RGBA32Uint are excluded.
 - **One device, one system version.** Nothing here has been tried on another phone, and the Adreno 830 that upstream supports has not been tested with these changes.
 - Submitting a job and waiting for it takes 0.19 to 0.25 ms, more than it should.

@@ -111,15 +111,70 @@ static MTL4BinaryFunctionDescriptor *archiveFunction4(NSString *name) {
     return d;
 }
 
+// Build a visible specialization and a graph with two calls. The
+// reader must distinguish different values and wiring under the same alias.
+static MTL4BinaryFunctionDescriptor *specializedArchive4(id<MTLLibrary> library, int offset) {
+    MTL4LibraryFunctionDescriptor *source = [MTL4LibraryFunctionDescriptor new];
+    source.name = @"archive_offset";
+    source.library = library;
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    int factor = 3;
+    [values setConstantValue:&offset type:MTLDataTypeInt atIndex:0];
+    [values setConstantValue:&factor type:MTLDataTypeInt withName:@"factor"];
+    MTL4SpecializedFunctionDescriptor *f = [MTL4SpecializedFunctionDescriptor new];
+    f.functionDescriptor = source;
+    f.constantValues = values;
+    f.specializedName = @"scale_and_offset";
+    MTL4BinaryFunctionDescriptor *d = [MTL4BinaryFunctionDescriptor new];
+    d.name = @"saved_offset";
+    d.functionDescriptor = f;
+    return d;
+}
+
+static MTL4BinaryFunctionDescriptor *stitchedArchive4(id<MTLLibrary> library, BOOL reverse) {
+    MTL4LibraryFunctionDescriptor *plus = [MTL4LibraryFunctionDescriptor new], *times = [MTL4LibraryFunctionDescriptor new];
+    plus.library = times.library = library;
+    plus.name = @"archive_plus";
+    times.name = @"archive_times";
+    id input = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:0];
+    id mid = [[MTLFunctionStitchingFunctionNode alloc] initWithName:reverse ? times.name : plus.name
+                                                        arguments:@[input] controlDependencies:@[]];
+    id end = [[MTLFunctionStitchingFunctionNode alloc] initWithName:reverse ? plus.name : times.name
+                                                        arguments:@[mid] controlDependencies:@[]];
+    MTL4StitchedFunctionDescriptor *f = [MTL4StitchedFunctionDescriptor new];
+    f.functionGraph = [[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"composed" nodes:@[mid] outputNode:end attributes:@[]];
+    f.functionDescriptors = @[plus, times];
+    MTL4BinaryFunctionDescriptor *d = [MTL4BinaryFunctionDescriptor new];
+    d.name = @"saved_composed";
+    d.functionDescriptor = f;
+    return d;
+}
+
+static NSString *archiveSource4(void) {
+    return @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "constant int offset [[function_constant(0)]];\n"
+            "constant int factor [[function_constant(1)]];\n"
+            "[[visible]] int archive_offset(int x) { return x * factor + offset; }\n"
+            "[[stitchable]] int archive_plus(int x) { return x + 7; }\n"
+            "[[stitchable]] int archive_times(int x) { return x * 5; }";
+}
+
 T(m4_binary_archive) {
     Test4 t = start4();
     NSURL *path = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
     @try {
+        NSError *compileError = nil;
+        id<MTLLibrary> library = [gDev newLibraryWithSource:archiveSource4() options:nil error:&compileError];
+        NEED(library, @"archive inputs %@", compileError);
         @autoreleasepool {
             id<MTL4Compiler> writer = capture4(MTL4PipelineDataSetSerializerConfigurationCaptureBinaries);
             NSError *error = nil;
             NEED([writer newBinaryFunctionWithDescriptor:archiveFunction4(@"f_sq") compilerTaskOptions:nil error:&error],
                  @"capture function: %@", error.localizedDescription);
+            NEED([writer newBinaryFunctionWithDescriptor:specializedArchive4(library, 13) compilerTaskOptions:nil error:&error],
+                 @"capture specialization %@", error);
+            NEED([writer newBinaryFunctionWithDescriptor:stitchedArchive4(library, NO) compilerTaskOptions:nil error:&error],
+                 @"capture graph %@", error);
             NEED([writer.pipelineDataSetSerializer serializeAsArchiveAndFlushToURL:path error:&error],
                  @"write function: %@", error.localizedDescription);
         }
@@ -128,6 +183,25 @@ T(m4_binary_archive) {
         NEED(archive, @"read function archive: %@", error.localizedDescription);
         id<MTL4BinaryFunction> square = [archive newBinaryFunctionWithDescriptor:archiveFunction4(@"f_sq") error:&error];
         NEED(square, @"read function: %@", error.localizedDescription);
+        id<MTL4BinaryFunction> add = [archive newBinaryFunctionWithDescriptor:specializedArchive4(library, 13) error:&error];
+        NEED(add, @"reload specialization %@", error);
+        id<MTL4BinaryFunction> graph = [archive newBinaryFunctionWithDescriptor:stitchedArchive4(library, NO) error:&error];
+        NEED(graph, @"reload graph %@", error);
+        for (MTL4BinaryFunctionDescriptor *changed in @[specializedArchive4(library, 14), stitchedArchive4(library, YES)]) {
+            NSError *mismatch = nil;
+            NEED(![archive newBinaryFunctionWithDescriptor:changed error:&mismatch] && mismatch, @"changed %@ accepted", changed.name);
+        }
+        if (gTry) {
+            // Drop the descriptions. The reopened file now supplies the
+            // actual function bytes and all constants for the GPU calls.
+            MTL4BinaryFunctionDescriptor *lookup = [MTL4BinaryFunctionDescriptor new];
+            lookup.name = @"saved_offset";
+            add = [archive newBinaryFunctionWithDescriptor:lookup error:&error];
+            NEED(add, @"name-only specialization %@", error);
+            lookup.name = @"saved_composed";
+            graph = [archive newBinaryFunctionWithDescriptor:lookup error:&error];
+            NEED(graph, @"name-only graph %@", error);
+        }
         NSError *miss = nil;
         MTL4BinaryFunctionDescriptor *uncaptured = archiveFunction4(@"f_neg");
         NEED(![archive newBinaryFunctionWithDescriptor:uncaptured error:&miss] && miss, @"uncaptured function accepted or missing error");
@@ -139,7 +213,7 @@ T(m4_binary_archive) {
         d.computeFunctionDescriptor = fn4(@"fptr", @"call");
         d.supportBinaryLinking = YES;
         MTL4PipelineStageDynamicLinkingDescriptor *links = [MTL4PipelineStageDynamicLinkingDescriptor new];
-        links.binaryLinkedFunctions = @[square, neg];
+        links.binaryLinkedFunctions = @[square, neg, add, graph];
         id<MTLComputePipelineState> p = [t.compiler newComputePipelineStateWithDescriptor:d dynamicLinkingDescriptor:links
                                                                     compilerTaskOptions:nil error:&error];
         NEED(p, @"link archived function: %@", error.localizedDescription);
@@ -151,12 +225,22 @@ T(m4_binary_archive) {
         [table setFunction:a atIndex:0];
         [table setFunction:b atIndex:1];
         [table setFunction:a atIndex:2];
-        id<MTLBuffer> out = gt_buf(NULL, 256);
-        begin4(&t, @[table, out]);
+        id<MTLVisibleFunctionTable> second = [p newVisibleFunctionTableWithDescriptor:td];
+        id<MTLFunctionHandle> c = [p functionHandleWithBinaryFunction:add], f = [p functionHandleWithBinaryFunction:graph];
+        NEED(second && c && f, @"archived specialization and graph handles");
+        [second setFunction:c atIndex:0];
+        [second setFunction:f atIndex:1];
+        [second setFunction:c atIndex:2];
+        id<MTLBuffer> out = gt_buf(NULL, 256), extra = gt_buf(NULL, 256);
+        begin4(&t, @[table, out, second, extra]);
         id<MTL4ComputeCommandEncoder> e = [t.buffer computeCommandEncoder];
         [e setComputePipelineState:p];
         [t.table setResource:table.gpuResourceID atBufferIndex:0];
         [t.table setAddress:out.gpuAddress atIndex:1];
+        [e setArgumentTable:t.table];
+        [e dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [t.table setResource:second.gpuResourceID atBufferIndex:0];
+        [t.table setAddress:extra.gpuAddress atIndex:1];
         [e setArgumentTable:t.table];
         [e dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [e endEncoding];
@@ -164,7 +248,10 @@ T(m4_binary_archive) {
         run4(t.queue, t.buffer);
         const int *values = out.contents;
         for (int i = 0; i < 64; i++) NEED(values[i] == (i % 3 == 1 ? -i : i*i), @"archived call %d got %d", i, values[i]);
-        SAY(@"standalone binary reload, strict miss, fallback, 64 GPU calls");
+        const int *more = extra.contents;
+        for (int i = 0; i < 64; i++)
+            NEED(more[i] == (i % 3 == 1 ? (i+7)*5 : i*3+13), @"archived graph or constant %d got %d", i, more[i]);
+        SAY(@"standalone binary, specialization, graph, strict misses, fallback, 128 GPU calls");
     } @finally {
         [NSFileManager.defaultManager removeItemAtURL:path error:nil];
     }

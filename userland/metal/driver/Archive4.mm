@@ -23,13 +23,168 @@ static NSError *archiveError(MTLBinaryArchiveError code, NSString *reason) {
 // is AIR. Keep those linkable library binaries once per library, alongside an optional
 // native pipeline archive. Pipeline-only files keep their original Metal format.
 @protocol AdrenoLibraryData
+- (id<MTLLibrary>)originalObject;
 - (NSData *)libraryDataContents;
 @end
 
 static NSData *libraryBytes(id<MTLLibrary> library) {
+    // The validation layer hands us an MTLLibrary wrapper.
+    if (![library respondsToSelector:@selector(libraryDataContents)] && [library respondsToSelector:@selector(originalObject)])
+        library = [(id<AdrenoLibraryData>)library originalObject];
     if (![library respondsToSelector:@selector(libraryDataContents)]) return nil;
     NSData *data = [(id<AdrenoLibraryData>)library libraryDataContents];
     return [data isKindOfClass:NSData.class] && data.length >= 88 && !memcmp(data.bytes, "MTLB", 4) ? data : nil;
+}
+
+// Save Metal's exact function constant type and the
+// occupied lanes, leaving out any uninitialised fourth lane of a three-vector.
+@protocol AdrenoConstant <NSObject>
+- (const void *)data;
+- (MTLDataType)dataType;
+- (NSUInteger)index;
+- (NSString *)name;
+@end
+
+@interface MTLFunctionConstantValues (AdrenoArchive)
+- (NSArray<id<AdrenoConstant>> *)newIndexedConstantArray;
+- (NSArray<id<AdrenoConstant>> *)newNamedConstantArray;
+@end
+
+static NSUInteger constantBytes(MTLDataType type) {
+    static const struct { MTLDataType first; NSUInteger bytes; } scalars[] = {
+        {MTLDataTypeFloat, 4}, {MTLDataTypeHalf, 2}, {MTLDataTypeBFloat, 2}, {MTLDataTypeBool, 1},
+        {MTLDataTypeChar, 1}, {MTLDataTypeUChar, 1}, {MTLDataTypeShort, 2}, {MTLDataTypeUShort, 2},
+        {MTLDataTypeInt, 4}, {MTLDataTypeUInt, 4}, {MTLDataTypeLong, 8}, {MTLDataTypeULong, 8},
+    };
+    for (auto scalar : scalars)
+        if (type >= scalar.first && type < scalar.first + 4) return (type - scalar.first + 1) * scalar.bytes;
+    return 0;
+}
+
+static NSDictionary *saveConstants(MTLFunctionConstantValues *values) {
+    if (!values) return @{};
+    if (![values respondsToSelector:@selector(newIndexedConstantArray)] ||
+        ![values respondsToSelector:@selector(newNamedConstantArray)]) return nil;
+    NSMutableDictionary *saved = [NSMutableDictionary dictionary];
+    for (unsigned named = 0; named < 2; ++named) {
+        NSArray *entries = named ? [values newNamedConstantArray] : [values newIndexedConstantArray];
+        if (!entries) return nil;
+        for (id<AdrenoConstant> c in entries) {
+            if (![c respondsToSelector:@selector(data)] || ![c respondsToSelector:@selector(dataType)] ||
+                ![c respondsToSelector:named ? @selector(name) : @selector(index)]) return nil;
+            NSUInteger bytes = constantBytes(c.dataType);
+            if (!bytes || !c.data) return nil;
+            NSString *key = named ? [@"n" stringByAppendingString:c.name] : [NSString stringWithFormat:@"i%lu", (unsigned long)c.index];
+            saved[key] = @[@(c.dataType), [NSData dataWithBytes:c.data length:bytes]];
+        }
+    }
+    return saved;
+}
+
+static MTLFunctionConstantValues *restoreConstants(NSDictionary *saved) {
+    if (![saved isKindOfClass:NSDictionary.class]) return nil;
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    for (NSString *key in saved) {
+        NSArray *entry = saved[key];
+        if (![key isKindOfClass:NSString.class] || key.length < 2 || ![entry isKindOfClass:NSArray.class] || entry.count != 2 ||
+            ![entry[0] isKindOfClass:NSNumber.class] || ![entry[1] isKindOfClass:NSData.class]) return nil;
+        MTLDataType type = MTLDataType([entry[0] unsignedIntegerValue]);
+        NSData *bytes = entry[1];
+        alignas(32) uint8_t lanes[32] = {};
+        if (!bytes.length || bytes.length != constantBytes(type) || bytes.length > sizeof lanes) return nil;
+        memcpy(lanes, bytes.bytes, bytes.length);
+        NSString *name = [key substringFromIndex:1];
+        if ([key hasPrefix:@"n"]) [values setConstantValue:lanes type:type withName:name];
+        else {
+            NSUInteger index = name.integerValue;
+            if (index >= 65536 || ![key isEqualToString:[NSString stringWithFormat:@"i%lu", (unsigned long)index]]) return nil;
+            [values setConstantValue:lanes type:type atIndex:index];
+        }
+    }
+    return values;
+}
+
+// Give each graph node a stable index in traversal order. Keep shared nodes,
+// input order, output and control dependencies distinct. No graph needs to be
+// compiled during a lookup: the archive holds the stitched library itself.
+static NSArray *graphKey(MTLFunctionStitchingGraph *graph) {
+    if (!graph.functionName.length) return nil;
+    for (id attribute in graph.attributes)
+        if (![attribute isKindOfClass:MTLFunctionStitchingAttributeAlwaysInline.class]) return nil;
+    NSMutableArray *queue = [NSMutableArray array], *nodes = [NSMutableArray array];
+    NSMapTable *ids = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory];
+    auto number = [&](id node) {
+        NSNumber *index = [ids objectForKey:node];
+        if (!index) {
+            index = @(queue.count);
+            [ids setObject:index forKey:node];
+            [queue addObject:node];
+        }
+        return index;
+    };
+    auto edges = [&](NSArray *list) {
+        NSMutableArray *indices = [NSMutableArray array];
+        for (id node in list) [indices addObject:number(node)];
+        return indices;
+    };
+    NSArray *roots = edges(graph.nodes);
+    NSNumber *output = graph.outputNode ? number(graph.outputNode) : @(-1);
+    for (NSUInteger i = 0; i < queue.count; ++i) {
+        id node = queue[i];
+        if ([node isKindOfClass:MTLFunctionStitchingInputNode.class]) {
+            [nodes addObject:@([(MTLFunctionStitchingInputNode *)node argumentIndex])];
+        } else if ([node isKindOfClass:MTLFunctionStitchingFunctionNode.class]) {
+            MTLFunctionStitchingFunctionNode *call = node;
+            if (!call.name.length) return nil;
+            NSArray *args = edges(call.arguments);
+            [nodes addObject:@[[call.name copy], args, edges(call.controlDependencies)]];
+        } else return nil;
+    }
+    return @[[graph.functionName copy], roots, output, @(graph.attributes.count), nodes];
+}
+
+static NSNumber *libraryIndex(id<MTLLibrary> library, NSArray<NSData *> *libraries, NSMutableArray<NSData *> *writer) {
+    NSData *data = libraryBytes(library);
+    if (!data) return nil;
+    NSUInteger index = [libraries indexOfObject:data];
+    if (index == NSNotFound) {
+        if (!writer) return nil;
+        index = writer.count;
+        [writer addObject:[data copy]];
+    }
+    return @(index);
+}
+
+// The complete descriptor participates in a strict lookup, including the
+// original binaries of the inputs to a graph. Recompiling them is unnecessary.
+static NSDictionary *functionKey(MTL4FunctionDescriptor *d, id<MTLDevice> device, NSArray *libraries, NSMutableArray *writer, unsigned depth = 0) {
+    if (depth > 32) return nil;
+    if ([d isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
+        MTL4LibraryFunctionDescriptor *f = (id)d;
+        if (f.library.device != device || !f.name.length) return nil;
+        NSNumber *index = libraryIndex(f.library, libraries, writer);
+        return index ? @{@"library": index, @"name": [f.name copy]} : nil;
+    }
+    if ([d isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
+        MTL4SpecializedFunctionDescriptor *f = (id)d;
+        NSDictionary *base = functionKey(f.functionDescriptor, device, libraries, writer, depth + 1);
+        NSDictionary *values = saveConstants(f.constantValues);
+        if (!base || !values) return nil;
+        return @{@"base": base, @"values": values, @"specializedName": [f.specializedName copy] ?: @""};
+    }
+    if ([d isKindOfClass:MTL4StitchedFunctionDescriptor.class]) {
+        MTL4StitchedFunctionDescriptor *f = (id)d;
+        NSArray *graph = graphKey(f.functionGraph);
+        if (!graph) return nil;
+        NSMutableArray *inputs = [NSMutableArray array];
+        for (MTL4FunctionDescriptor *input in f.functionDescriptors) {
+            NSDictionary *key = functionKey(input, device, libraries, writer, depth + 1);
+            if (!key) return nil;
+            [inputs addObject:key];
+        }
+        return @{@"graph": graph, @"inputs": inputs};
+    }
+    return nil;
 }
 
 static NSURL *temporaryArchive() {
@@ -49,16 +204,32 @@ static NSURL *temporaryArchive() {
 
 - (BOOL)readContainer:(NSData *)bytes pipeline:(NSData **)pipeline error:(NSError **)error {
     id root = [NSPropertyListSerialization propertyListWithData:bytes options:NSPropertyListImmutable format:nil error:error];
-    if (![root isKindOfClass:NSDictionary.class] || ![root[@"AdrenoMetal4"] isEqual:@1]) return NO;
+    if (![root isKindOfClass:NSDictionary.class]) return NO;
+    const bool extended = [root[@"AdrenoMetal4"] isEqual:@2];
+    if (!extended && ![root[@"AdrenoMetal4"] isEqual:@1]) return NO;
     id functions = root[@"functions"], libraries = root[@"libraries"], binaries = root[@"pipelines"];
     if (![functions isKindOfClass:NSDictionary.class] || ![libraries isKindOfClass:NSArray.class] ||
         (binaries && ![binaries isKindOfClass:NSData.class])) return NO;
     for (NSData *data in libraries)
         if (![data isKindOfClass:NSData.class] || data.length < 88 || memcmp(data.bytes, "MTLB", 4)) return NO;
     for (NSArray *entry in [functions allValues]) {
-        if (![entry isKindOfClass:NSArray.class] || entry.count != 3 || ![entry[0] isKindOfClass:NSString.class] ||
+        if (![entry isKindOfClass:NSArray.class] || entry.count != (extended ? 4u : 3u) || ![entry[0] isKindOfClass:NSString.class] ||
             ![entry[1] isKindOfClass:NSNumber.class] || ![entry[2] isKindOfClass:NSNumber.class] ||
             [entry[2] unsignedIntegerValue] >= [(NSArray *)libraries count]) return NO;
+        if (extended) {
+            NSDictionary *key = entry[3];
+            if (![key isKindOfClass:NSDictionary.class]) return NO;
+            if (key[@"base"]) {
+                if (![key[@"specializedName"] isKindOfClass:NSString.class] || !restoreConstants(key[@"values"])) return NO;
+                key = key[@"base"];
+                if (![key isKindOfClass:NSDictionary.class]) return NO;
+            }
+            if (key[@"graph"]) {
+                NSArray *graph = key[@"graph"];
+                if (![graph isKindOfClass:NSArray.class] || graph.count != 5 || ![graph[0] isEqual:entry[0]] ||
+                    ![key[@"inputs"] isKindOfClass:NSArray.class]) return NO;
+            } else if (![key[@"name"] isEqual:entry[0]] || ![key[@"library"] isEqual:entry[2]]) return NO;
+        }
     }
     _functions = functions;
     _libraries = libraries;
@@ -130,13 +301,23 @@ static NSURL *temporaryArchive() {
     if (entry && descriptor.options == [entry[1] unsignedIntegerValue]) {
         NSString *name = entry[0];
         NSData *bytes = _libraries[[entry[2] unsignedIntegerValue]];
-        MTL4LibraryFunctionDescriptor *d = (id)descriptor.functionDescriptor;
-        if (!d || ([d isKindOfClass:MTL4LibraryFunctionDescriptor.class] && d.library.device == _owner &&
-                   [name isEqualToString:d.name] && [bytes isEqualToData:libraryBytes(d.library)])) {
+        NSDictionary *key = entry.count == 4 ? entry[3] : @{@"name": name, @"library": entry[2]};
+        if (!descriptor.functionDescriptor || [key isEqual:functionKey(descriptor.functionDescriptor, _owner, _libraries, nil)]) {
             dispatch_data_t air = dispatch_data_create(bytes.bytes, bytes.length, nil, ^{ (void)bytes; });
             id<MTLLibrary> library = [_owner newLibraryWithData:air error:error];
             if (!library) return nil;
-            id<MTLFunction> source = [library newFunctionWithName:name];
+            id<MTLFunction> source;
+            if (key[@"base"]) {
+                // Specialization is part of linking. Use only the archived AIR and
+                // saved values, even when the caller supplied a full descriptor.
+                MTLFunctionDescriptor *function = [MTLFunctionDescriptor new];
+                function.name = name;
+                NSString *alias = key[@"specializedName"];
+                if (alias.length) function.specializedName = alias;
+                function.constantValues = restoreConstants(key[@"values"]);
+                source = [library newFunctionWithDescriptor:function error:error];
+                if (!source) return nil;
+            } else source = [library newFunctionWithName:name];
             if (source.functionType == MTLFunctionTypeVisible || source.functionType == MTLFunctionTypeIntersection) {
                 AdrenoBinaryFunction *function = [[AdrenoBinaryFunction alloc] initWithDescriptor:descriptor source:source];
                 if (function) return function;
@@ -208,33 +389,19 @@ static NSURL *temporaryArchive() {
         if (_configuration & MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors)
             [super addBinaryFunctionWithDescriptor:descriptor];
         if (!_binaries || _captureFailure) return;
-        NSError *failure = nil;
-        if ([descriptor.functionDescriptor isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
-            NSData *data = libraryBytes(library);
-            if (!data) {
-                _captureFailure = archiveError(MTLBinaryArchiveErrorCompilationFailure, @"library does not expose a linkable binary");
-                return;
-            }
-            NSUInteger index = [_libraries indexOfObject:data];
-            if (index == NSNotFound) {
-                index = _libraries.count;
-                [_libraries addObject:[data copy]];
-            }
-            NSString *key = descriptor.name ?: function.name;
-            NSArray *value = @[function.name, @(descriptor.options), @(index)];
-            if (_functions[key] && ![_functions[key] isEqual:value]) {
-                _captureFailure = archiveError(MTLBinaryArchiveErrorUnexpectedElement, @"conflicting binary function names");
-                return;
-            }
-            _functions[key] = value;
+        NSNumber *index = libraryIndex(library, _libraries, _libraries);
+        NSDictionary *signature = functionKey(descriptor.functionDescriptor, _owner, _libraries, _libraries);
+        if (!index || !signature || !function.name.length) {
+            _captureFailure = archiveError(MTLBinaryArchiveErrorCompilationFailure, @"cannot archive this linkable function");
             return;
         }
-        MTLFunctionDescriptor *capture = [function copy];
-        capture.binaryArchives = nil;
-        capture.options &= ~MTLFunctionOptionFailOnBinaryArchiveMiss;
-        if (![_binaries addFunctionWithDescriptor:capture library:library error:&failure])
-            _captureFailure = failure ?: archiveError(MTLBinaryArchiveErrorCompilationFailure, @"cannot archive this binary function");
-        else _hasNative = true;
+        NSString *key = descriptor.name ?: function.name;
+        NSArray *value = @[[function.name copy], @(descriptor.options), index, signature];
+        if (_functions[key] && ![_functions[key] isEqual:value]) {
+            _captureFailure = archiveError(MTLBinaryArchiveErrorUnexpectedElement, @"conflicting binary function names");
+            return;
+        }
+        _functions[key] = value;
     }
 }
 
@@ -253,7 +420,7 @@ static NSURL *temporaryArchive() {
 
 - (BOOL)writeBinariesToURL:(NSURL *)url error:(NSError **)error {
     if (!_functions.count) return [_binaries serializeToURL:url error:error];
-    NSMutableDictionary *archive = [@{@"AdrenoMetal4": @1, @"functions": _functions, @"libraries": _libraries} mutableCopy];
+    NSMutableDictionary *archive = [@{@"AdrenoMetal4": @2, @"functions": _functions, @"libraries": _libraries} mutableCopy];
     if (_hasNative) {
         NSURL *file = temporaryArchive();
         @try {

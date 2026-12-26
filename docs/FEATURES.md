@@ -18,16 +18,17 @@ Upstream TurnipMetal at v0.15.0 refuses these or has only part of them. Most hav
 | --- | --- | --- |
 | Ray tracing | Acceleration structures of triangles and bounding boxes, one level or instances; build, refit, copy, compact; intersectors, ray queries, intersection function tables; rays from kernels and fragment functions | `ray.*` |
 | Mesh shaders | Object and mesh functions, payloads, fragment inputs per primitive, direct and indirect draws | `mesh.*` |
-| Tile shaders | Tile pipelines between draws, explicit and implicit imageblocks, threadgroup memory of a tile, raster order groups | `tile.*` |
+| Tile shaders | Layered explicit and implicit imageblocks, colour coverage masks, multisampling, tile memory and raster order groups | `tile.*`, `metal4.tile_ms` |
 | Function pointers | Visible function tables, linked functions, binary functions, from kernels and render pipelines | `fptr.*` |
 | Dynamic libraries | `MTLDynamicLibrary` made, written to a file and read back; preloaded libraries; install names | `core.dynamic_library` |
 | Indirect command buffers | Encoded by kernels as well as by the CPU: draws and dispatches | `icb.*`, `render.icb`, `compute.icb` |
+| Indirect stage-in | GPU-written grid origins and extents, returning to a direct region on the next dispatch | `compute.indirect_region` |
 | Sparse textures | Sparse heaps, mappings made and taken away, mips, residency in shaders (`sparse_sample`) | `sparse.*` |
 | Counters | Timestamps at the bounds of encoders and stages, resolved on the CPU or the GPU, in nanoseconds | `counter.timestamps` |
 | Vertex amplification | Up to eight views | `views.amplification` |
 | Sample positions | Programmable with 2, 4 and 8 samples | `msaa.positions`, `msaa.8x` |
 | Visibility results | Accumulate results across render passes | `render.occlusion` |
-| Block reads | Horizontal and vertical texel pairs, signed offsets and clamp to edge with a constant sampler | `apple7.block_read` |
+| Block reads | Horizontal and vertical pairs, signed offsets and per-axis clamp to edge with constant or bound samplers. Includes 1D, 2D, buffer, cube, cube array and depth textures | `apple7.block_read` |
 | Variable rasterization rate | Separable maps with up to three intervals per axis, CPU and shader coordinate conversion | `views.rate_map` |
 | Resolve filters | Depth and stencil | `msaa.depth_filters`, `msaa.stencil_filter` |
 | Shader core | Barycentric coordinates, pull-model interpolation, votes and ballots, quad-group scans, SIMD-group matrices, floating-point atomics, 64-bit atomics in buffers | `apple7.*`, `simd.*`, `atomic.*` |
@@ -56,7 +57,10 @@ This feature is available independently of the [Apple GPU family](https://develo
 
 `supportsFamily(.metal4)` returns true. The [Metal 4 tests](TESTING.md#metal-4) exercise these parts of the API.
 
-- Command queues, allocators, reusable command buffers, residency sets, events, barriers, commit feedback and drawable presentation.
+- Command queues, reusable command buffers, residency sets, events, barriers, commit feedback and drawable presentation.
+  Each Metal 4 allocator owns the GPU argument blocks it leases to recorded commands. `allocatedSize` reports their
+  reserved bytes. Reset makes those blocks reusable. Wait for the GPU to finish using the allocator before reset.
+  Turnip command streams are recycled separately by the queue.
 - Argument tables with up to 31 buffers, 128 textures and 16 samplers. Compute and render encoders support copies, indirect dispatches
   and draws, depth testing, suspended and resumed passes, mesh and tile shaders, and building acceleration structures.
 - Synchronous and asynchronous compilation, function constants, static and binary linking. Render pipeline specialisation covers
@@ -67,12 +71,16 @@ This feature is available independently of the [Apple GPU family](https://develo
 - Pipeline data sets record scripts and binaries. Archive lookups for compute and render pipelines can require a cache hit.
   Compiler lookup lists can fall back to compilation on a miss. Standalone library functions use a versioned
   archive containing linkable binaries. The final Adreno code is generated when linking a pipeline. Strict
-  lookups match the library bytes, function, alias and options. Specialised and stitched binary archives are unverified.
+  lookups match the library bytes, function, alias, options, typed constants and stitch graph. The archive stores
+  stitched libraries and reconstructs specialisations from AIR and the recorded constants.
 - Tensor resources support explicit strides, GPU copies, reshaping and CPU transfers. The global MSL tensor path uses
-  a GPU descriptor for each tensor's plane addresses, dimensions and strides. See the tests for the covered types.
+  a GPU descriptor for each tensor's plane addresses, dimensions and strides. Single-plane inline descriptors
+  support nested slices, device buffers, threadgroup arrays and private thread arrays. Packed Int4 and UInt2
+  transfers use element strides. The SDK requires the first dimension of a copy's origin and extent to be byte aligned.
 - The system compiler specialises a packaged network. The driver supplies tensor bindings, command ordering, barriers
-  and fences. A three-dispatch ReLU test checks data before and after inference and reuses the command buffer.
-  Coverage of other operators, shapes and multi-model workloads is unknown.
+  and fences. Tests cover three ReLU dispatches around GPU copies and two networks submitted in alternating
+  order, including two-input Float32 arithmetic and a rank-three Float16 polynomial. Other operators, dynamic
+  shapes and larger models need independent testing.
 - Timestamp heaps with CPU and GPU resolves. Sampled encoders return program address tables for the primary
   Adreno binaries. Hardware performance counters and collection of program counter samples remain unavailable.
 - Private ray tracing commands store and restore primitive and instance structures on the GPU. The versioned
@@ -86,7 +94,7 @@ If a heap is created first, the pool holds the larger of 16 MiB and the heap siz
 the pool at 16 MiB. Later heaps must fit in the remaining space. The queue can update or copy mappings. Copies keep the source
 mapped and the two resources share writes.
 
-Remaining limits include inline tensors, transfers starting inside a byte and conditional execution.
+Remaining limits include multi-plane inline tensors, conditional tile dispatch and hardware performance sampling.
 
 ## Limits
 
@@ -98,8 +106,10 @@ These are refused or missing today:
 - **Mesh shaders** need a separate hardware pass to see earlier vertex or fragment writes. An explicit Metal 4 barrier between
   those stages splits the pass and continues any active visibility query. For GPU-determined mesh counts, the initial
   memory estimate is 64 MiB. Mesh draws in indirect command buffers are refused.
-- **Tile shaders**: a dispatch ends the hardware's render pass and starts another, so they cost more than on Apple's GPUs. Not with
-  several samples, and not with the eighth colour attachment.
+- **Tile shaders** split the hardware render pass. For multisampling, the GPU expands each sample into a temporary
+  buffer, runs the tile function and restores modified attachments with a per-sample draw. This adds memory traffic.
+  The conversion uses strips of whole tiles with a 16 MiB scratch budget. Explicit imageblock storage is separate
+  and scales with width, height, sample count and layer count. The implementation keeps one colour entry per sample.
 - **Vertex amplification** together with indirect command buffers or mesh shaders.
 - **Rasterization rate maps** use the highest requested rate within each interval across layers, rounded up to whole pixels.
   Rendering uses up to nine clipped viewports per draw. This can repeat vertex work and vertex shader side effects.

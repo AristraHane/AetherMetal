@@ -135,7 +135,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsConditionalTileDispatch { return NO; }
 - (BOOL)supportsMSAADepthResolveFilter { return YES; }
 - (BOOL)supportsMSAAStencilResolveFilter { return YES; }
-- (BOOL)supportsIndirectStageInRegion { return NO; }
+- (BOOL)supportsIndirectStageInRegion { return YES; }
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
 
 // Memory is one for the CPU and the GPU.

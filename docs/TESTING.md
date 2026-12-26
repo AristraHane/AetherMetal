@@ -4,7 +4,7 @@
 
 ## The test application
 
-`tests/app` contains 126 graphics tests for iOS, plus benchmarks. The tests check results such as buffer contents, pixels, timestamps
+`tests/app` contains 134 graphics tests for iOS, plus benchmarks. The tests check results such as buffer contents, pixels, timestamps
 and callbacks. Most can also run on a Mac with Apple's driver.
 
 **On a Mac**, build the command line tool and give it the names of tests or groups to run.
@@ -29,9 +29,9 @@ The application runs all tests except benchmarks by default. Pass `metal4.` as a
 
 | Run | Passed | Failed | Unsupported |
 | --- | ---: | ---: | --- |
-| Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 126 | 0 | 0 |
-| Metal 4 only, included in the iOS row above | 22 | 0 | 0 |
-| Metal 4 only, Mac with Apple's driver and `MTL_DEBUG_LAYER=1` | 19 | 0 | 0 |
+| Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 134 | 0 | 0 |
+| Metal 4 only, included in the iOS row above | 26 | 0 | 0 |
+| Metal 4 only, Mac with Apple's driver and `MTL_DEBUG_LAYER=1` | 23 | 0 | 0 |
 
 These are results on specific hardware. They do not establish full Metal 4 conformance.
 
@@ -39,10 +39,12 @@ These are results on specific hardware. They do not establish full Metal 4 confo
 
 | Test | What it checks |
 | --- | --- |
+| `metal4.allocator` | Record three command buffers before submission, check 873 dispatches over three rounds and reuse argument memory after reset |
 | `metal4.compute`, `metal4.indirect` | Argument table updates, barriers, copies, asynchronous function specialisation and indirect dispatch of groups or individual threads |
 | `metal4.render`, `metal4.depth` | Pixel readback after a queue barrier, dynamic vertex strides, indirect indexed draws and depth occlusion |
 | `metal4.resume` | A pass split across two command buffers in one submission, texture and sampler IDs, render timestamps |
 | `metal4.mesh`, `metal4.tile` | Direct and indirect mesh draws with an object shader, a tile shader between draws |
+| `metal4.tile_ms` | Two tile dispatches on an sRGB attachment, pixel and masked writes, 29,928 samples at 8× |
 | `metal4.ray` | Triangle and instance acceleration structures, compacted size, per-primitive data refit and ray hits |
 | `metal4.serialization` | Bundled driver only. Re-export relocated BLAS and TLAS, inspect the tree on the CPU, compare traversal stack and eight size fields, trace rays and refit per-primitive data |
 | `metal4.tools` | Bundled driver only. Program ranges for two dispatches and two draws, batch IDs, tool buffer overrides and original argument restoration |
@@ -53,9 +55,11 @@ These are results on specific hardware. They do not establish full Metal 4 confo
 | `metal4.sparse` | Nonzero heap offsets, 16 KiB buffer and texture aliases, a tile mapping copied from `(1,0)` to `(0,1)` and zero reads after unmapping |
 | `metal4.views` | Mip swizzle, stable resource IDs, copied views after releasing the source pool and writes through a buffer view |
 | `metal4.archive` | Mixed archives, compute and render hits, strict misses, alias conflicts, flush and compiler fallback |
-| `metal4.binary_archive` | Reopen a standalone binary function archive, require a hit and a miss, link and check results on the GPU |
-| `metal4.tensor` | Strided tensors, private reshaping, UInt4 values and auxiliary UE8M0 scale data |
+| `metal4.binary_archive` | Reopen ordinary, specialised and stitched functions by name or descriptor, reject changed constants and graph edges, check 128 GPU calls |
+| `metal4.tensor` | Strided transfers, private reshaping, UInt4 values, UE8M0 scales and packed Int4 and UInt2 reshapes |
 | `metal4.msltensor` | Reflected arguments, 7×5 Float32 tensor with different row strides, 35 writes and untouched padding |
+| `metal4.inline_tensor` | Nested slices from a shifted handle, private and threadgroup storage, strides, extents and untouched padding |
+| `metal4.networks` | Three rounds with two models in alternating order, 288 Float32 and 576 Float16 results |
 | `metal4.ml` | 48 ReLU results across three submissions, reflected bindings, a placement heap, GPU copies, command buffer reuse, ML fences and barriers |
 | `metal4.drawable` | iOS only. A foreground `CAMetalLayer` provides a drawable for BGRA pixel readback and a presentation callback |
 
@@ -63,7 +67,17 @@ The bundled mesh test checks per-primitive data after pipeline specialisation. O
 returned zero. There the default test checks specialised solid colour and ordinary direct and indirect draws
 with per-primitive data separately. Run the CLI with `-f metal4.mesh` to exercise the same combination.
 
-The build creates the tiny ReLU fixture locally using Python 3, `coremlc` and `metal-package-builder`. When the package is unavailable, `metal4.ml` reports `UNSUPPORTED`.
+For packed Int4 and UInt2 copies with a nonzero first-axis origin, the reference Mac on macOS 27.2.1
+used the element offset as a byte offset. The default Mac test exercises nonzero row offsets. The bundled
+driver and `-f metal4.tensor` also check nonzero offsets along the first dimension, in elements.
+
+The build creates the three fixtures locally using Python 3, `coremlcompiler` and `metal-package-builder`.
+A missing package produces `UNSUPPORTED` for the affected test. The graphs compute `relu(x)`,
+`relu(a+b)*a` and `x*x+x`. Tests compare every output against a CPU reference.
+
+The related `tile.multisample`, `tile.ms_planes` and `tile.ms_cells` tests exercise wide and tall attachments,
+float and integer targets including colour slot 7, memoryless resolve, three layers and partial tile regions.
+`compute.indirect_region` alternates immediate and GPU-written grid regions.
 
 With the bundled driver, `metal4.counters` also tries to resolve three timestamps into space for one. It checks for an error
 in the commit feedback and verifies that the buffer is unchanged. The Mac skips this invalid input because API validation can

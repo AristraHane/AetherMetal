@@ -177,10 +177,19 @@ Units unitsOfStages(MTLStages stages) {
 
 // ---- command buffers
 
-// The memory of the commands belongs to the command buffer that is committed, and goes when that is done.
-@implementation AdrenoCommandAllocator
-- (void)reset { [self _executeResetHandlers]; }
-- (uint64_t)allocatedSize { return 0; }
+// Argument blocks belong to the Metal 4 allocator. Turnip command streams
+// are separate, recycled by the queue after the GPU completes them.
+@implementation AdrenoCommandAllocator {
+    ArgumentHeap _heap;
+}
+- (void)lendTo:(AdrenoCommandBuffer *)work __attribute__((objc_direct)) {
+    work->_upkeep.useHeap(_heap, self);
+}
+- (void)reset {
+    _heap.reset();
+    [self _executeResetHandlers];
+}
+- (uint64_t)allocatedSize { return _heap.allocatedSize(); }
 @end
 
 // Metal keeps the actual graph encoder in its preCommit list. Route ordering
@@ -311,20 +320,23 @@ Units unitsOfStages(MTLStages stages) {
     if ((self = [super initWithDevice:device])) _device = device;
     return self;
 }
-- (void)begin __attribute__((objc_direct)) {
+- (void)beginWithHeap:(id<MTL4CommandAllocator>)allocator __attribute__((objc_direct)) {
     // preCommit: enumerates a buffer's network encoders. Do not submit them a second time on reuse.
     if ([self respondsToSelector:@selector(clearMLCommandEncoderList)]) [self clearMLCommandEncoderList];
     _nextBatch = 0;
     _work = (AdrenoCommandBuffer *)[_device->_recorder commandBuffer];
+    if ([allocator isKindOfClass:[AdrenoCommandAllocator class]] && allocator.device == _device)
+        [(AdrenoCommandAllocator *)allocator lendTo:_work];
+    else [_work fail:@"a command allocator from a different device"];
     _beforeCommands = 0;
 }
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator {
     [super beginCommandBufferWithAllocator:allocator];
-    [self begin];
+    [self beginWithHeap:allocator];
 }
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator options:(MTL4CommandBufferOptions *)options {
     [super beginCommandBufferWithAllocator:allocator options:options];
-    [self begin];
+    [self beginWithHeap:allocator];
 }
 - (void)endCommandBuffer {}
 

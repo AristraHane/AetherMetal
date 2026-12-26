@@ -206,6 +206,37 @@ T(indirect) {
     SAY(@"5x2x1 groups of 16 from the GPU");
     return GT_PASS;
 }
+T(indirect_region) {
+    id<MTLBuffer> data = gt_buf(NULL, 64), output = gt_buf(NULL, 3 * 256);
+    id<MTLComputePipelineState> set = gt_cps(@"basic", @"region_args"), read = gt_cps(@"basic", @"region_info");
+    id<MTLCommandBuffer> b = [gQ commandBuffer];
+    id<MTLComputeCommandEncoder> e = [b computeCommandEncoder];
+    [e setComputePipelineState:set];
+    [e setBuffer:data offset:0 atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [e setComputePipelineState:read];
+    for (int j = 0; j < 3; ++j) {
+        [e setBuffer:output offset:j * 256 atIndex:0];
+        if (j == 1)
+            [e setStageInRegionWithIndirectBuffer:data indirectBufferOffset:4];
+        else
+            [e setStageInRegion:MTLRegionMake3D(j + 1, 2, 3, 10, 17, 19)];
+        [e dispatchThreadgroupsWithIndirectBuffer:data indirectBufferOffset:28 threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    }
+    [e endEncoding];
+    gt_run(b);
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 8; ++i) {
+            const int region[] = {j + 1, 2, 3, i, 10, 17, 19, i}, generated[] = {5, 7, 9, i, 11, 13, 15, i};
+            const int *actual = (const int *)output.contents + j * 64 + i * 8;
+            for (int k = 0; k < 8; ++k) {
+                int want = j == 1 ? generated[k] : region[k];
+                NEED(actual[k] == want, @"region %d thread %d field %d got %d expected %d", j, i, k, actual[k], want);
+            }
+        }
+    SAY(@"direct, GPU-written, direct stage-in regions with indirect dispatch");
+    return GT_PASS;
+}
 T(barriers) { // a chain of 64 dispatches in one encoder, serial and concurrent with barriers
     for (int c = 0; c < 2; c++) {
         id<MTLComputePipelineState> k = gt_cps(@"basic", @"copy");
@@ -1293,6 +1324,7 @@ const GTest gt_core[] = {{"core.dynamic_library", dynamic_library},
                          {"compute.integers", integers},
                          {"compute.source", source},
                          {"compute.indirect", indirect},
+                         {"compute.indirect_region", indirect_region},
                          {"compute.barriers", barriers},
                          {"compute.icb", icb_gpu_heapless},
                          {"atomic.basic", atomics},

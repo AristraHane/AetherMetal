@@ -1,14 +1,11 @@
 // Copyright (c) 2026 @hane.fly
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// A real ML Program packaged by shaders/metal4_model.py. A GPU copy on either side of
-// the network checks that it runs at the right place on the command buffer timeline.
-T(m4_ml) {
-    NSString *path = [gRes stringByAppendingPathComponent:@"relu.mtlpackage"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:path]) gt_skip(@"the Metal ML package builder was unavailable");
-    Test4 t = start4();
+static id<MTL4MachineLearningPipelineState> model4(Test4 *t, NSString *name) {
+    NSString *path = [gRes stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"mtlpackage"]];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) gt_skip(@"missing ML package %@", name);
     NSError *error = nil;
     id<MTLLibrary> library = [gDev newLibraryWithURL:[NSURL fileURLWithPath:path isDirectory:YES] error:&error];
-    NEED(library && [library.functionNames containsObject:@"main"], @"missing ReLU entry point %@", error);
+    NEED(library && [library.functionNames containsObject:@"main"], @"model entry %@ %@", name, error);
     MTL4LibraryFunctionDescriptor *function = [MTL4LibraryFunctionDescriptor new];
     function.library = library;
     function.name = @"main";
@@ -16,8 +13,17 @@ T(m4_ml) {
     pd.machineLearningFunctionDescriptor = function;
     pd.options = [MTL4PipelineOptions new];
     pd.options.shaderReflection = MTL4ShaderReflectionBindingInfo;
-    id<MTL4MachineLearningPipelineState> pipeline = [t.compiler newMachineLearningPipelineStateWithDescriptor:pd error:&error];
-    NEED(pipeline, @"ReLU pipeline %@", error);
+    id<MTL4MachineLearningPipelineState> state = [t->compiler newMachineLearningPipelineStateWithDescriptor:pd error:&error];
+    NEED(state, @"model pipeline %@ %@", name, error);
+    return state;
+}
+
+// A real ML Program packaged by shaders/metal4_model.py. A GPU copy on either side of
+// the network checks that it runs at the right place on the command buffer timeline.
+T(m4_ml) {
+    Test4 t = start4();
+    NSError *error = nil;
+    id<MTL4MachineLearningPipelineState> pipeline = model4(&t, @"relu");
     NSArray<id<MTLBinding>> *bindings = pipeline.reflection.bindings;
     NEED(bindings.count == 2 && bindings[0].type == MTLBindingTypeTensor && bindings[1].type == MTLBindingTypeTensor,
          @"ReLU reflection %@", bindings);
@@ -85,5 +91,81 @@ T(m4_ml) {
         for (int i = 0; i < 16; i++) NEED(dst[i] == fmaxf(0, src[i]), @"ReLU pass %d index %d, %g from %g", pass, i, dst[i], src[i]);
     }
     SAY(@"ReLU on 48 floats, input and output blits, reused command buffer, ML fences and barriers");
+    return GT_PASS;
+}
+
+T(m4_networks) {
+    Test4 t = start4();
+    NSError *error = nil;
+    id<MTL4MachineLearningPipelineState> models[2] = {model4(&t, @"combine"), model4(&t, @"curve")};
+    id<MTLBuffer> buffers[5];
+    id<MTLHeap> heaps[2];
+    id<MTL4ArgumentTable> tables[2];
+    NSMutableArray *resident = [NSMutableArray array];
+    for (int i = 0; i < 2; ++i) {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.size = MAX(models[i].intermediatesHeapSize, 65536);
+        heaps[i] = [gDev newHeapWithDescriptor:hd];
+        MTLTensorDescriptor *d = [MTLTensorDescriptor new];
+        d.dimensions = [[MTLTensorExtents alloc] initWithRank:2+i values:(NSInteger[]){32, 3, 2}];
+        d.strides = [[MTLTensorExtents alloc] initWithRank:2+i values:(NSInteger[]){1, 32, 96}];
+        d.dataType = i ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32;
+        d.usage = MTLTensorUsageMachineLearning;
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+        ad.maxBufferBindCount = 3-i;
+        tables[i] = [gDev newArgumentTableWithDescriptor:ad error:&error];
+        NEED(tables[i] && heaps[i], @"model resources %d %@", i, error);
+        [resident addObjectsFromArray:@[heaps[i], models[i]]];
+        NSArray<id<MTLBinding>> *bindings = models[i].reflection.bindings;
+        NEED(bindings.count == 3-i, @"model %d bindings %lu", i, (unsigned long)bindings.count);
+        for (int j = 0; j < 3-i; ++j) {
+            id<MTLBuffer> buf = gt_buf(NULL, 384);
+            buffers[3*i+j] = buf;
+            id<MTLTensor> tensor = [buf newTensorWithDescriptor:d offset:0 error:&error];
+            NEED(tensor && bindings[j].type == MTLBindingTypeTensor, @"model %d tensor %d %@", i, j, error);
+            [tables[i] setResource:tensor.gpuResourceID atBufferIndex:bindings[j].index];
+            [resident addObjectsFromArray:@[buf, tensor]];
+        }
+    }
+    float *a = buffers[0].contents, *b = buffers[1].contents, *ab = buffers[2].contents;
+    _Float16 *x = buffers[3].contents, *curve = buffers[4].contents;
+    begin4(&t, resident);
+    for (int round = 0; round < 3; ++round) {
+        if (round) {
+            [t.allocator reset];
+            [t.buffer beginCommandBufferWithAllocator:t.allocator];
+        }
+        for (int j = 0; j < 96; ++j) {
+            a[j] = ((j*5+round)%21-10) * .125f;
+            b[j] = ((j*7+round)%19-9) * .25f;
+            ab[j] = -99;
+        }
+        for (int j = 0; j < 192; ++j) {
+            x[j] = ((j*3+round)%31-15)*.125f;
+            curve[j] = -99;
+        }
+        for (int j = 0; j < 2; ++j) {
+            int i = (round+j)%2;
+            id<MTL4MachineLearningCommandEncoder> ml = [t.buffer machineLearningCommandEncoder];
+            NEED(ml, @"model %d encoder", i);
+            [ml setPipelineState:models[i]];
+            [ml setArgumentTable:tables[i]];
+            [ml dispatchNetworkWithIntermediatesHeap:heaps[i]];
+            [ml endEncoding];
+        }
+        [t.buffer endCommandBuffer];
+        run4(t.queue, t.buffer);
+        for (int j = 0; j < 96; ++j) {
+            float want = fmaxf(a[j]+b[j],0)*a[j];
+            NEED(ab[j] == want, @"combine %d at %d got %g expected %g", round, j, ab[j], want);
+        }
+        for (int j = 0; j < 192; ++j) {
+            float want = (float)x[j]*x[j]+x[j];
+            NEED(curve[j] == want, @"curve %d at %d got %g expected %g", round, j, (double)curve[j], want);
+        }
+    }
+    SAY(@"three rounds of two networks, 288 Float32 and 576 Float16 values");
     return GT_PASS;
 }

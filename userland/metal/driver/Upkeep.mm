@@ -40,6 +40,38 @@ void freeBlock(adreno::Device *gpu, const ArgumentBlock &block) {
 
 }  // namespace
 
+ArgumentHeap::~ArgumentHeap() {
+    for (const auto &block : _blocks) freeBlock(_gpu, block);
+}
+
+ArgumentBlock ArgumentHeap::lease(adreno::Device *gpu, size_t bytes) {
+    std::lock_guard lock(_lock);
+    _gpu = gpu;
+    for (size_t i = _next; i < _blocks.size(); ++i) {
+        if (_blocks[i].memory.bytes < bytes) continue;
+        std::swap(_blocks[i], _blocks[_next]);
+        return _blocks[_next++];
+    }
+    auto block = makeBlock(gpu, std::max(bytes, blockBytes));
+    if (!block.isOfGpu()) return block;                 // the command buffer owns this failure and reports it
+    block.borrowed = true;
+    _blocks.push_back(block);
+    std::swap(_blocks.back(), _blocks[_next++]);
+    _bytes += block.memory.bytes;
+    return block;
+}
+
+uint64_t ArgumentHeap::allocatedSize() {
+    std::lock_guard lock(_lock);
+    return _bytes;
+}
+
+void ArgumentHeap::reset() {
+    // Metal requires all work using this allocator to be complete before reset.
+    std::lock_guard lock(_lock);
+    _next = 0;
+}
+
 uint64_t Upkeep::nextSerial() {
     static std::atomic<uint64_t> serial;
     return ++serial;
@@ -48,15 +80,18 @@ uint64_t Upkeep::nextSerial() {
 Slice Upkeep::allocate(size_t bytes, size_t alignment) {
     size_t at = (_used + alignment - 1) & ~(alignment - 1);
     if (_blocks.empty() || at + bytes > _blocks.back().memory.bytes) {
-        ArgumentBlock block = {};
-        os_unfair_lock_lock(&poolLock);
-        const bool pooled = bytes <= blockBytes && !pool().empty();
-        if (pooled) {
-            block = pool().back();
-            pool().pop_back();
+        if (_heap) _blocks.push_back(_heap->lease(_device->_gpu, bytes));
+        else {
+            ArgumentBlock block = {};
+            os_unfair_lock_lock(&poolLock);
+            const bool pooled = bytes <= blockBytes && !pool().empty();
+            if (pooled) {
+                block = pool().back();
+                pool().pop_back();
+            }
+            os_unfair_lock_unlock(&poolLock);
+            _blocks.push_back(pooled ? block : makeBlock(_device->_gpu, std::max(bytes, blockBytes)));
         }
-        os_unfair_lock_unlock(&poolLock);
-        _blocks.push_back(pooled ? block : makeBlock(_device->_gpu, std::max(bytes, blockBytes)));
         at = 0;
     }
     _used = at + bytes;
@@ -79,6 +114,7 @@ void Upkeep::absorb(Upkeep &&other) {
     if (_blocks.size() == other._blocks.size()) _used = other._used;
     std::ranges::copy(other._commands, std::back_inserter(_commands));
     std::ranges::copy(other._queries, std::back_inserter(_queries));
+    other._heap = nullptr;
     other._objects.clear();
     other._blocks.clear();
     other._commands.clear();
@@ -92,12 +128,14 @@ void Upkeep::release() {
     for (VkQueryPool queries : _queries) vkDestroyQueryPool(gpu->handle, queries, nullptr);
     os_unfair_lock_lock(&poolLock);
     std::erase_if(_blocks, [](const ArgumentBlock &block) {
+        if (block.borrowed) return true;
         const bool keep = block.isOfGpu() && block.memory.bytes <= blockBytes && pool().size() < blocksKept;
         if (keep) pool().push_back(block);
         return keep;
     });
     os_unfair_lock_unlock(&poolLock);
     for (const ArgumentBlock &block : _blocks) freeBlock(gpu, block);
+    _heap = nullptr;
     _objects.clear();
     _blocks.clear();
     _commands.clear();

@@ -177,3 +177,52 @@ T(m4_tile) {
     SAY(@"draw, tile average in threadgroup memory, draw");
     return GT_PASS;
 }
+
+T(m4_tile_ms) {
+    Test4 t = start4();
+    const int n = [gDev supportsTextureSampleCount:8] ? 8 : 4;
+    const MTLPixelFormat fmt = MTLPixelFormatRGBA8Unorm_sRGB;
+    MTL4RenderPipelineDescriptor *pd = [MTL4RenderPipelineDescriptor new];
+    pd.vertexFunctionDescriptor = fn4(@"tile_ms", @"tile_fullscreen");
+    pd.fragmentFunctionDescriptor = fn4(@"tile_ms", @"tile_seed");
+    pd.rasterSampleCount = n;
+    pd.colorAttachments[0].pixelFormat = fmt;
+    id<MTLRenderPipelineState> draw = render4(&t, pd);
+    MTL4TileRenderPipelineDescriptor *td = [MTL4TileRenderPipelineDescriptor new];
+    td.tileFunctionDescriptor = fn4(@"tile_ms", @"tile_broadcast");
+    td.rasterSampleCount = n;
+    td.threadgroupSizeMatchesTileSize = YES;
+    td.colorAttachments[0].pixelFormat = fmt;
+    id<MTLRenderPipelineState> tile = render4(&t, td);
+
+    enum { W = 87, H = 43 };
+    id<MTLTexture> color = gt_target(fmt, W, H, n, MTLStorageModePrivate);
+    MTL4RenderPassDescriptor *pass = pass4(color);
+    pass.tileWidth = pass.tileHeight = 16;
+    begin4(&t, @[color]);
+    id<MTL4RenderCommandEncoder> e = [t.buffer renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:draw];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e setRenderPipelineState:tile];
+    for (int i = 0; i < 2; ++i) [e dispatchThreadsPerTile:MTLSizeMake(e.tileWidth, e.tileHeight, 1)];
+    [e endEncoding];
+    [t.buffer endCommandBuffer];
+    run4(t.queue, t.buffer);
+
+    id<MTLBuffer> samples = gt_buf(NULL, W*H*n*4);
+    gt_kernel(gt_cps(@"tile_ms", @"unpack_tile"), @[color, samples], MTLSizeMake(W,H,1), MTLSizeMake(8,8,1));
+    const uint8_t *pixel = samples.contents;
+    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) for (int i = 0; i < n; ++i) {
+        // Pixel-rate writes update sample zero. A coverage mask selects every sample.
+        float r = 9 + (n - 1) * 8.5f, g = x + 63.75f;
+        if (y & 1) {
+            r = i ? 9 + 17*i : r + (r - 9)/n;
+            g = i ? x : x + 31.875f * (1 + 1.f/n);
+        }
+        NEED(fabsf(pixel[0] - r) <= 3 && fabsf(pixel[1] - g) <= 4 && abs(pixel[2] - y) <= 2 && pixel[3] == 255,
+             @"broadcast %dx at %d %d sample %d got %u %u %u %u", n, x, y, i, pixel[0], pixel[1], pixel[2], pixel[3]);
+        pixel += 4;
+    }
+    SAY(@"%dx sRGB, two tile dispatches, %d samples", n, W*H*n);
+    return GT_PASS;
+}

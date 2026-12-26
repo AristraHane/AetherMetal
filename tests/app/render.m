@@ -903,7 +903,67 @@ T(block_read) {
                      j, value.x, source[taps[j]]);
             }
         }
-        SAY(@"horizontal and vertical pairs, signed offsets, clamp to edge");
+        // Exercise the other coordinate layouts using a runtime sampler. Test
+        // the final texel too, where the second member must clamp to the edge.
+        MTLTextureDescriptor *line = [MTLTextureDescriptor new];
+        line.textureType = MTLTextureType1D;
+        line.pixelFormat = MTLPixelFormatR32Float;
+        line.width = 8;
+        line.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> one = [gDev newTextureWithDescriptor:line];
+        MTLTextureDescriptor *bd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                                                          width:8
+                                                                                resourceOptions:MTLResourceStorageModeShared
+                                                                                          usage:MTLTextureUsageShaderRead];
+        id<MTLBuffer> values = gt_buf(NULL, 256);
+        id<MTLTexture> linear = [values newTextureWithDescriptor:bd offset:0 bytesPerRow:256];
+        MTLTextureDescriptor *cd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatR32Float size:8 mipmapped:NO];
+        cd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> cube = [gDev newTextureWithDescriptor:cd];
+        cd.textureType = MTLTextureTypeCubeArray;
+        cd.arrayLength = 2;
+        id<MTLTexture> cubes = [gDev newTextureWithDescriptor:cd];
+        id<MTLTexture> depth = gt_target(MTLPixelFormatDepth32Float, 8, 8, 1, MTLStorageModePrivate);
+        NEED(one && linear && cube && cubes && depth, @"block textures");
+        [one replaceRegion:MTLRegionMake1D(0, 8) mipmapLevel:0 withBytes:source bytesPerRow:0];
+        for (unsigned i = 0; i < 8; ++i)
+            ((uint32_t *)values.contents)[i] = 310 + i;
+        for (int i = 0; i < 12; ++i) {
+            float face[64];
+            for (int j = 0; j < 64; ++j)
+                face[j] = i * 100 + j;
+            if (i < 6)
+                [cube replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 slice:i withBytes:face bytesPerRow:32 bytesPerImage:256];
+            [cubes replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 slice:i withBytes:face bytesPerRow:32 bytesPerImage:256];
+        }
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor new];
+        pass.depthAttachment.texture = depth;
+        pass.depthAttachment.clearDepth = 0.25;
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.normalizedCoordinates = NO;
+        sd.sAddressMode = sd.tAddressMode = sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
+        id<MTLSamplerState> sampler = [gDev newSamplerStateWithDescriptor:sd];
+        id<MTLCommandBuffer> cb = [gQ commandBuffer];
+        [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:gt_cps(@"pairs", @"pairs_more")];
+        [enc setSamplerState:sampler atIndex:0];
+        [enc setTextures:(id<MTLTexture>[]){one, linear, cube, cubes, depth} withRange:NSMakeRange(0, 5)];
+        [enc setBuffer:output offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+        [enc endEncoding];
+        gt_run(cb);
+        for (int i = 0; i < 8; ++i) {
+            int next = MIN(i + 1, 7);
+            float expected[] = {1 + next, 310 + next, 316 + next, 801 + 8 * next, 0.25f};
+            for (int j = 0; j < 5; ++j) {
+                float got = ((float *)output.contents)[5 * i + j];
+                NEED(got == expected[j], @"block %d at %d got %g expected %g", j, i, got, expected[j]);
+            }
+        }
+        SAY(@"1D, 2D, buffer, cube, cube array and depth, offsets and edge clamping");
         return GT_PASS;
     }
     gt_skip(@"needs Metal 4.1");

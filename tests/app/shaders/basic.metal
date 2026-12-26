@@ -50,3 +50,16 @@ kernel void view3(texture3d<float> a [[texture(0)]], texturecube<float> c [[text
     constexpr sampler s(filter::linear, address::clamp_to_edge); o[0] = a.sample(s, float3(.5)); const float3 d[6] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
     for (uint i = 0; i < 6; i++) o[1 + i] = c.sample(s, d[i]); for (uint i = 0; i < 3; i++) o[7 + i] = r.read(uint2(1), i); for (uint i = 0; i < 4; i++) o[10 + i] = m.read(uint2(0), i); o[14] = m.gather(s, float2(.25), int2(0), component::x); }
 kernel void samplers(texture2d<float> t [[texture(0)]], sampler a [[sampler(0)]], sampler b [[sampler(1)]], sampler c [[sampler(2)]], sampler d [[sampler(3)]], device float4 *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { float2 p = float2(i * .13f - .7f, i * .07f - .3f); o[i * 4] = t.sample(a, p, level(0)); o[i * 4 + 1] = t.sample(b, p, level(0)); o[i * 4 + 2] = t.sample(c, p, level(0)); o[i * 4 + 3] = t.sample(d, p, level(0)); }
+
+kernel void region_args(device uint *a [[buffer(0)]]) {
+    // Region and dispatch arguments follow a single word of padding.
+    a[1] = 5; a[2] = 7; a[3] = 9;
+    a[4] = 11; a[5] = 13; a[6] = 15;
+    a[7] = 2; a[8] = 1; a[9] = 1;
+}
+
+kernel void region_info(device uint4 *out [[buffer(0)]], uint3 origin [[grid_origin]],
+                        uint3 size [[grid_size]], uint i [[thread_position_in_grid]]) {
+    out[2*i] = uint4(origin, i);
+    out[2*i+1] = uint4(size, i);
+}

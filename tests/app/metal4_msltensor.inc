@@ -76,3 +76,61 @@ T(m4_msltensor) {
     SAY(@"MSL tensor 7x5, two reflected tensors, dynamic extents, strides 10/12, 35 writes and untouched padding");
     return GT_PASS;
 }
+
+T(m4_inline_tensor) {
+    Test4 t = start4();
+    NSError *error = nil;
+    MTL4ComputePipelineDescriptor *pd = [MTL4ComputePipelineDescriptor new];
+    pd.computeFunctionDescriptor = fn4(@"msltensor", @"tensor_inline_device");
+    id<MTLComputePipelineState> device = [t.compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&error];
+    NEED(device, @"inline device kernel %@", error);
+    pd.computeFunctionDescriptor = fn4(@"msltensor", @"tensor_inline_local");
+    id<MTLComputePipelineState> local = [t.compiler newComputePipelineStateWithDescriptor:pd compilerTaskOptions:nil error:&error];
+    NEED(local, @"inline local kernel %@", error);
+
+    float in[64], initial[64];
+    for (int i = 0; i < 64; ++i) {
+        in[i] = i + 0.25f;
+        initial[i] = -987.f;
+    }
+    id<MTLBuffer> input = gt_buf(in, sizeof in), output = gt_buf(initial, sizeof initial);
+    id<MTLBuffer> shape = gt_buf(NULL, 8 * sizeof(int)), gathered = gt_buf(NULL, 16 * sizeof(int));
+    MTLTensorDescriptor *d = [MTLTensorDescriptor new];
+    d.usage = MTLTensorUsageCompute;
+    d.dataType = MTLTensorDataTypeFloat32;
+    d.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:(NSInteger[]){7, 5}];
+    d.strides = [[MTLTensorExtents alloc] initWithRank:2 values:(NSInteger[]){1, 10}];
+    id<MTLTensor> source = [input newTensorWithDescriptor:d offset:0 error:&error];
+    NEED(source, @"inline source %@", error);
+    begin4(&t, @[source, input, output, shape, gathered]);
+    id<MTL4ComputeCommandEncoder> e = [t.buffer computeCommandEncoder];
+    [e setComputePipelineState:device];
+    [t.table setResource:source.gpuResourceID atBufferIndex:0];
+    [t.table setAddress:output.gpuAddress atIndex:1];
+    [t.table setAddress:shape.gpuAddress atIndex:2];
+    [e setArgumentTable:t.table];
+    [e dispatchThreads:MTLSizeMake(4, 3, 1) threadsPerThreadgroup:MTLSizeMake(4, 3, 1)];
+    [e setComputePipelineState:local];
+    [t.table setAddress:gathered.gpuAddress atIndex:0];
+    [e setArgumentTable:t.table];
+    [e dispatchThreads:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    [e endEncoding];
+    [t.buffer endCommandBuffer];
+    run4(t.queue, t.buffer);
+
+    const int want[] = {4, 3, 1, 10, 1, 11, 0, 0};
+    const int *dims = shape.contents, *cross = gathered.contents;
+    for (int i = 0; i < 8; ++i)
+        NEED(dims[i] == want[i], @"inline shape %d got %d expected %d", i, dims[i], want[i]);
+    for (int y = 0; y < 3; ++y) for (int x = 0; x < 4; ++x)
+        initial[(y+1)*11+x+1] = in[(y+2)*10+x+2] * 2.f + x;
+    const float *got = output.contents;
+    for (int i = 0; i < 64; ++i)
+        NEED(got[i] == initial[i], @"inline data %d got %g expected %g", i, got[i], initial[i]);
+    for (int i = 0; i < 16; ++i) {
+        const int other = 15 - i, expected = other*32 + (other+1)%5 + i*32 + (i+2)%5;
+        NEED(cross[i] == expected, @"inline local %d got %d expected %d", i, cross[i], expected);
+    }
+    SAY(@"device, threadgroup, thread, shifted handle, nested slices and padding");
+    return GT_PASS;
+}

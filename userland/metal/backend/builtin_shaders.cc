@@ -529,7 +529,7 @@ void convertTimes(const Rows &rows) {
 }
 
 // The component of one sample of the texture in SLOT.
-nir_def *sampleOf(const Rows &rows, nir_def *slot, nir_def *sample, nir_alu_type type) {
+nir_def *sampleTexel(const Rows &rows, nir_def *slot, nir_def *sample, nir_alu_type type) {
     nir_builder *b = rows.b;
     nir_tex_instr *fetch = nir_tex_instr_create(b->shader, 3);
     fetch->op = nir_texop_txf_ms;
@@ -541,8 +541,30 @@ nir_def *sampleOf(const Rows &rows, nir_def *slot, nir_def *sample, nir_alu_type
     fetch->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, descriptor(b, slot));
     nir_def_init(&fetch->instr, &fetch->def, 4, 32);
     nir_builder_instr_insert(b, &fetch->instr);
-    return nir_channel(b, &fetch->def, 0);
+    return &fetch->def;
 }
+
+nir_def *sampleOf(const Rows &rows, nir_def *slot, nir_def *sample, nir_alu_type type) {
+    return nir_channel(rows.b, sampleTexel(rows, slot, sample, type), 0);
+}
+
+// MSAA attachments cannot be storage images on Turnip. Expand each sample into a
+// full-width texel before the tile dispatch, then restore with a sample-frequency draw.
+void readTile(const Rows &rows, nir_alu_type type) {
+    using R = adreno::TileRows;
+    nir_builder *b = rows.b;
+    nir_def *x = nir_channel(b, rows.at, 0), *y = nir_channel(b, rows.at, 1);
+    nir_def *samples = rows.word(offsetof(R, samples)), *pitch = rows.word(offsetof(R, pitch));
+    nir_def *pixel = nir_vec2(b, nir_udiv(b, x, samples), y);
+    pixel = nir_iadd(b, pixel, rows.load(offsetof(R, origin), 2));
+    nir_def *value = sampleTexel({b, rows.record, pixel}, rows.word(offsetof(R, slot)), nir_umod(b, x, samples), type);
+    nir_def *index = nir_iadd(b, nir_imul(b, pitch, y), x);
+    nir_def *dst = nir_iadd(b, rows.address(offsetof(R, address)), nir_u2u64(b, nir_ishl_imm(b, index, 4)));
+    nir_store_global(b, value, dst, .align_mul = 16);
+}
+void readTileFloat(const Rows &r) { readTile(r, nir_type_float32); }
+void readTileUInt(const Rows &r) { readTile(r, nir_type_uint32); }
+void readTileInt(const Rows &r) { readTile(r, nir_type_int32); }
 
 // Each sixteen-byte pair holds the destination GPU address and a fresh occlusion query result.
 // The encoder starts another batch when two queries would update the same counter.
@@ -643,6 +665,60 @@ size_t printCompute(struct tu_compiler &compiler, const char *name, unsigned ind
     const size_t size = blob.size;
     blob_finish(&blob);
     return size;
+}
+
+bool printTileRestore(tu_compiler &compiler, const nir_shader_compiler_options *options, unsigned variant, glsl_base_type type) {
+    using R = adreno::TileRows;
+    nir_builder vs = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "tile vertices");
+    nir_builder fs = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, options, "tile samples");
+    // Turnip supplies SYSTEM_VALUE_VERTEX_ID, including for a draw that starts at zero.
+    nir_def *id = nir_load_vertex_id(&vs);
+    auto coordinate = [&](int bit) {
+        return nir_bcsel(&vs, nir_ieq_imm(&vs, id, bit), nir_imm_float(&vs, 3), nir_imm_float(&vs, -1));
+    };
+    auto *position = nir_variable_create(vs.shader, nir_var_shader_out, glsl_vec4_type(), "position");
+    position->data.location = VARYING_SLOT_POS;
+    nir_store_var(&vs, position, nir_vec4(&vs, coordinate(1), coordinate(2), nir_imm_float(&vs, 0), nir_imm_float(&vs, 1)), 15);
+
+    const unsigned offset = shader::recordAddressOffset(shader::Stage::Fragment);
+    nir_def *record = nir_load_push_constant(&fs, 2, 32, nir_imm_int(&fs, offset), .base = 0, .range = shader::pushConstantBytes);
+    nir_def *xy = nir_f2u32(&fs, nir_trim_vector(&fs, nir_load_frag_coord(&fs), 2));
+    Rows rows{&fs, nir_pack_64_2x32(&fs, record), xy};
+    nir_def *local = nir_isub(&fs, xy, rows.load(offsetof(R, origin), 2));
+    nir_def *row = nir_imul(&fs, nir_channel(&fs, local, 1), rows.word(offsetof(R, pitch)));
+    nir_def *first = nir_imul(&fs, nir_channel(&fs, local, 0), rows.word(offsetof(R, samples)));
+    nir_def *index = nir_iadd(&fs, nir_iadd(&fs, row, first), nir_load_sample_id(&fs));
+    nir_def *src = nir_iadd(&fs, rows.address(offsetof(R, address)), nir_u2u64(&fs, nir_ishl_imm(&fs, index, 4)));
+    nir_def *texel = nir_load_global(&fs, 4, 32, src, .access = ACCESS_NON_WRITEABLE, .align_mul = 16);
+    auto *color = nir_variable_create(fs.shader, nir_var_shader_out, glsl_vector_type(type, 4), "sample");
+    color->data.location = FRAG_RESULT_DATA0;
+    nir_store_var(&fs, color, texel, 15);
+    fs.shader->info.fs.uses_sample_shading = true;
+
+    nir_shader *stages[MESA_SHADER_STAGES] = {};
+    tu_shader_key keys[MESA_SHADER_STAGES] = {};
+    tu_shader *compiled[MESA_SHADER_STAGES] = {};
+    VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES] = {};
+    tu_pipeline_layout layout = {};
+    layout.push_constant_size = shader::pushConstantBytes;
+    keys[MESA_SHADER_FRAGMENT].dynamic_renderpass = true;
+    for (auto *s : {vs.shader, fs.shader}) {
+        nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+        auto &key = keys[s->info.stage];
+        stages[s->info.stage] = s;
+        tu_shader_key_subgroup_size(&key, false, false, nullptr, &compiler);
+        tu_preprocess_nir(&compiler, s, &key);
+    }
+    if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
+        return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        struct blob blob;
+        blob_init(&blob);
+        tu_shader_write(compiled[i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX], &blob);
+        print("adreno_tile_restore", variant * 2 + i, blob);
+        blob_finish(&blob);
+    }
+    return true;
 }
 
 // ---- the shaders that build acceleration structures
@@ -824,7 +900,8 @@ int main() {
     printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_command_step = {adreno_command_step_0, %zu};\n",
            patching);
     void (*const conversions[])(const Rows &) = {decode, encode, convertInstances, keepUserIDs, convertMatrix, convertTimes,
-                                                         resolveSamples, accumulateVisibility, serializeBVH, deserializeBVH, measureBVH};        // by adreno::Conversion
+                                                         resolveSamples, accumulateVisibility, serializeBVH, deserializeBVH, measureBVH,
+                                                         readTileFloat, readTileUInt, readTileInt};        // by adreno::Conversion
     size_t conversionSizes[std::size(conversions)];
     for (unsigned i = 0; i < std::size(conversions); i++)
         if (!(conversionSizes[i] = printCompute(compiler, "adreno_conversion", i, conversion(nirOptions, conversions[i]))))
@@ -832,6 +909,14 @@ int main() {
     printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_conversions[] = {\n");
     for (unsigned i = 0; i < std::size(conversions); i++)
         printf("{adreno_conversion_%u, %zu},\n", i, conversionSizes[i]);
+    printf("};\n");
+    for (unsigned i = 0; i < 3; ++i) {
+        const glsl_base_type types[] = {GLSL_TYPE_FLOAT, GLSL_TYPE_UINT, GLSL_TYPE_INT};
+        if (!printTileRestore(compiler, nirOptions, i, types[i])) return 1;
+    }
+    printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_tile_programs[] = {\n");
+    for (unsigned i = 0; i < 6; ++i)
+        printf("{adreno_tile_restore_%u, sizeof(adreno_tile_restore_%u)},\n", i, i);
     printf("};\n");
     return printBuilders(compiler, info.threadsize_base) ? 0 : 1;
 }

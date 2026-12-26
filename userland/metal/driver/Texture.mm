@@ -201,7 +201,7 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
         else if (_features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)
             flags |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     }
-    if (depth && _shape.samples > 1) flags |= VK_IMAGE_USAGE_SAMPLED_BIT;              // see adreno::SampleRows
+    if (_shape.samples > 1) flags |= VK_IMAGE_USAGE_SAMPLED_BIT;                       // depth resolves and tile sample reads
     if (self.storageMode == MTLStorageModeMemoryless) return flags | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
     flags |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (may(usage, MTLTextureUsageShaderWrite) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) flags |= VK_IMAGE_USAGE_STORAGE_BIT;

@@ -5,6 +5,55 @@ static MTLTensorExtents *tensorXY(NSInteger x, NSInteger y) {
     return [[MTLTensorExtents alloc] initWithRank:2 values:(NSInteger[]){x, y}];
 }
 
+// The slice origins and widths count elements, but need to begin and end on byte boundaries.
+// Copy twelve packs through differently shaped slices, leaving both buffers' padding intact.
+static void packedTensorCopy(Test4 *t, MTLTensorDataType type, int group) {
+    NSError *error = nil;
+    MTLTensorDescriptor *d = [MTLTensorDescriptor new];
+    d.usage = MTLTensorUsageCompute;
+    d.dataType = type;
+    d.dimensions = tensorXY(64, 5);
+    d.strides = tensorXY(1, 128 * group);
+    id<MTLBuffer> src = gt_buf(NULL, 768), dst = gt_buf(NULL, 768);
+    memset(src.contents, 0x55, src.length);
+    memset(dst.contents, 0xa5, dst.length);
+    id<MTLTensor> a = [src newTensorWithDescriptor:d offset:128 error:&error];
+    NEED(a, @"packed source type %lu %@", (unsigned long)type, error);
+    id<MTLTensor> b = [dst newTensorWithDescriptor:d offset:128 error:&error];
+    NEED(b, @"packed destination type %lu %@", (unsigned long)type, error);
+    // macOS 27.2.1's GPU copy uses the innermost origin as a byte offset.
+    // Exercise nonzero element offsets on the test driver and in forced runs.
+    const int left = gTry || gForce ? 1 : 0, right = 3 * left;
+    MTLTensorExtents *from = tensorXY(left * group, 1), *size = tensorXY(3 * group, 4);
+    MTLTensorExtents *to = tensorXY(right * group, 2), *extent = tensorXY(4 * group, 3);
+    uint8_t input[32], expected[768], output[40], want[40];
+    memset(input, 0x77, sizeof input);
+    memset(expected, 0x55, sizeof expected);
+    for (int i = 0; i < 12; ++i)
+        input[i/3*8 + i%3*2] = expected[256 + left + i/3*128 + i%3] = 0x23 + 11*i;
+    [a replaceSliceOrigin:from sliceDimensions:size withBytes:input strides:tensorXY(2, 8 * group)];
+    NEED(!memcmp(src.contents, expected, sizeof expected), @"packed host write, %d per byte", group);
+
+    [t->allocator reset];
+    begin4(t, @[a, b, src, dst]);
+    id<MTL4ComputeCommandEncoder> e = [t->buffer computeCommandEncoder];
+    [e copyFromTensor:a sourceOrigin:from sourceDimensions:size toTensor:b destinationOrigin:to destinationDimensions:extent];
+    [e endEncoding];
+    [t->buffer endCommandBuffer];
+    run4(t->queue, t->buffer);
+    memset(expected, 0xa5, sizeof expected);
+    memset(want, 0x88, sizeof want);
+    memset(output, 0x88, sizeof output);
+    const int pitch = 9 * group + group / 2;
+    for (int i = 0; i < 12; ++i) {
+        expected[384 + right + i/4*128 + i%4] = 0x23 + 11*i;
+        if (i % 4) want[(i/4 * pitch)/group + (i%4 - 1)*2] = 0x23 + 11*i;
+    }
+    NEED(!memcmp(dst.contents, expected, sizeof expected), @"packed GPU reshape, %d per byte", group);
+    [b getBytes:output strides:tensorXY(2, pitch) fromSliceOrigin:tensorXY((right + 1) * group, 2) sliceDimensions:tensorXY(3 * group, 3)];
+    NEED(!memcmp(output, want, sizeof output), @"packed host read, %d per byte", group);
+}
+
 T(m4_tensor) {
     Test4 t = start4();
     NSError *error = nil;
@@ -98,7 +147,9 @@ T(m4_tensor) {
         [planes getBytes:readback strides:tensorXY(1, 4) fromSliceOrigin:zero sliceDimensions:tensorXY(4, 2) plane:MTLTensorPlaneTypeScales];
         NEED(!memcmp(readback, factors, sizeof factors) && !memcmp(scales.contents + 128, factors, 4), @"tensor scale data");
         NEED(!memcmp(data.contents + 128, bytes, 64) && !memcmp(data.contents + 256, bytes + 64, 64), @"tensor packed data");
-        SAY(@", UInt4 data and UE8M0 scales");
+        packedTensorCopy(&t, MTLTensorDataTypeInt4, 2);
+        packedTensorCopy(&t, MTLTensorDataTypeUInt2, 4);
+        SAY(@", UInt4 data and UE8M0 scales, strided Int4 and UInt2 reshapes");
     }
     return GT_PASS;
 }

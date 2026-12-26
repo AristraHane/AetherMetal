@@ -4,6 +4,7 @@
 #import "BlitEncoder.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace {
 
@@ -19,6 +20,9 @@ NSMapTable<NSNumber *, AdrenoTensor *> *tensorIDs() {
 struct Runs {
     NSUInteger rank = 0, count[MTL_TENSOR_MAX_RANK], step[MTL_TENSOR_MAX_RANK];
     NSUInteger base = 0, bytes = 0, run = 0, span = 0;
+    // Only packed host arrays can have a row pitch that is a fraction of a byte.
+    // Keep their step and span in elements until all dimension offsets are summed.
+    unsigned unitShift = 0;
 
     bool start(NSUInteger bits, NSUInteger width) {
         if (!bits || !width || width > NSUIntegerMax / bits || width * bits % 8) return false;
@@ -28,7 +32,7 @@ struct Runs {
     bool append(NSUInteger n, NSUInteger stride) {
         if (!n || stride < span || n - 1 > (NSUIntegerMax - span) / stride) return false;
         if (n == 1) return true;
-        if (!rank && stride == run) run *= n;
+        if (!rank && stride == span) run *= n;
         else {
             count[rank] = n;
             step[rank++] = stride;
@@ -38,13 +42,14 @@ struct Runs {
         return true;
     }
     NSUInteger at(NSUInteger pos) const {
-        NSUInteger offset = base + pos % run;
+        const NSUInteger first = base + pos % run;
+        NSUInteger offset = 0;
         pos /= run;
         for (NSUInteger i = 0; i < rank; i++) {
             offset += pos % count[i] * step[i];
             pos /= count[i];
         }
-        return offset;
+        return first + (offset >> unitShift);
     }
 };
 
@@ -121,13 +126,20 @@ struct Plane {
         if (!steps || steps.rank != rank) return false;
         const NSUInteger group = bits < 8 ? 8 / bits : 1;
         if (!runs.start(bits, group)) return false;
+        if (group > 1) {
+            runs.unitShift = std::countr_zero(group);
+            runs.span = group;
+        }
         NSUInteger minimum = 1;
         for (NSUInteger i = 0; i < rank; i++) {
             NSInteger stride = [steps extentAtDimensionIndex:i], n = [size extentAtDimensionIndex:i];
+            // The innermost host stride separates complete packs. Outer strides
+            // count individual elements, even for formats with several in a byte.
+            const NSUInteger scale = group == 1 ? bits / 8 : i ? 1 : group;
             if (stride <= 0 || NSUInteger(stride) < minimum || NSUInteger(stride) > NSUIntegerMax / n ||
-                (group > 1 && (!i ? stride != 1 : stride % group)) || NSUInteger(stride) > NSUIntegerMax / bits) return false;
+                NSUInteger(stride) > NSUIntegerMax / scale) return false;
             minimum = NSUInteger(stride) * n;
-            if (!runs.append(i ? n : n / group, !i && group > 1 ? 1 : stride * bits / 8)) return false;
+            if (!runs.append(i ? n : n / group, NSUInteger(stride) * scale)) return false;
         }
         return true;
     }

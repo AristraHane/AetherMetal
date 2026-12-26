@@ -233,9 +233,13 @@ Shape addressed(Shape s) {
 }
 
 // Reads a cube, whose descriptor takes directions only, by sampling a face at the centre of a texel.
-nir_def *readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, Operands &o) {
+nir_def *readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number, nir_def *coordinate, nir_def *level, nir_def **missing) {
     auto *b = c.b();
-    nir_def *texel = o.index(), *face = o.index(), *layer = s.array ? o.index() : nullptr, *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(b, 0);
+    nir_def *texel = nir_trim_vector(b, coordinate, 2), *face = nir_channel(b, coordinate, 2), *layer = nullptr;
+    if (s.array) {
+        layer = nir_udiv_imm(b, face, 6);
+        face = nir_umod_imm(b, face, 6);
+    }
     nir_def *size = emit(c, nir_texop_txs, s, nir_type_int, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_lod, level)});
     nir_def *at = nir_fadd_imm(b, nir_fdiv(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_u2f32(b, texel), 2), 1), nir_i2f32(b, nir_trim_vector(b, size, 2))), -1);
     nir_def *right = nir_channel(b, at, 0), *down = nir_channel(b, at, 1), *left = nir_fneg(b, right), *up = nir_fneg(b, down), *one = nir_imm_float(b, 1), *back = nir_imm_float(b, -1);
@@ -245,7 +249,7 @@ nir_def *readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type num
     for (unsigned i = 1; i < 6; ++i) direction = nir_bcsel(b, nir_ieq_imm(b, face, i), directions[i], direction);
     if (layer) direction = append(b, direction, nir_u2f32(b, layer));
     return emit(c, nir_texop_txl, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.plainSampler(VK_FILTER_NEAREST)),
-                                              nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))});
+                                              nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))}, false, 0, missing);
 }
 
 constexpr uint64_t readWrite = 3;                      // the access operand: sample, read, write, read_write
@@ -264,19 +268,29 @@ Image image(const Call &c, const Shape &s, nir_def *slot, nir_def *coordinate) {
 // texelFetch does not use a sampler. Apply the requested integer address mode at the selected mip level.
 // Never clamp an array slice. A read with the default sampler keeps the GPU's normal out-of-bounds behaviour.
 nir_def *clampRead(const Call &c, Shape s, nir_def *slot, nir_def *coord, nir_def *lod) {
-    auto it = c.t.entry.samplers.find(c.operand(1)->stripPointerCasts());
-    if (it == c.t.entry.samplers.end() || s.buffer() || s.cube()) return coord;
     auto *b = c.b();
-    const auto &sampler = it->second;
-    const unsigned modes[] = {sampler.addressU, sampler.addressV, sampler.addressW};
-    const unsigned dims = coord->num_components - unsigned(s.array);
+    if (isZero(c.operand(1))) return coord;
+    auto it = c.t.entry.samplers.find(c.operand(1)->stripPointerCasts());
+    uint32_t edges = 0;
+    nir_def *dynamic = nullptr;
+    if (it != c.t.entry.samplers.end()) {
+        const auto &sampler = it->second;
+        if (sampler.addressU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) edges |= shader::samplerEdge(0);
+        if (sampler.addressV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) edges |= shader::samplerEdge(1);
+        if (sampler.addressW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) edges |= shader::samplerEdge(2);
+    } else if (!llvm::isa<llvm::UndefValue>(c.operand(1))) dynamic = nir_u2u32(b, c.def(1));
+    const unsigned dims = coord->num_components - unsigned(s.array || s.cube());
     nir_def *size = nullptr, *lanes[4] = {};
     for (unsigned i = 0; i < coord->num_components; i++) {
         lanes[i] = nir_channel(b, coord, i);
-        if (i >= dims || modes[i] != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) continue;
-        if (!size) size = emit(c, nir_texop_txs, s, nir_type_int, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot),
-                                                                  nir_tex_src_for_ssa(nir_tex_src_lod, lod)});
-        lanes[i] = nir_imin(b, nir_imax(b, lanes[i], nir_imm_int(b, 0)), nir_iadd_imm(b, nir_channel(b, size, i), -1));
+        if (i >= dims || (!dynamic && !(edges & shader::samplerEdge(i)))) continue;
+        if (!size) {
+            llvm::SmallVector<nir_tex_src, 2> src{nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot)};
+            if (!s.buffer() && !s.multisampled()) src.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, lod));
+            size = emit(c, nir_texop_txs, s, nir_type_int, src);
+        }
+        nir_def *clamped = nir_imin(b, nir_imax(b, lanes[i], nir_imm_int(b, 0)), nir_iadd_imm(b, nir_channel(b, size, i), -1));
+        lanes[i] = dynamic ? nir_bcsel(b, nir_test_mask(b, dynamic, shader::samplerEdge(i)), clamped, lanes[i]) : clamped;
     }
     return size ? nir_vec(b, lanes, coord->num_components) : coord;
 }
@@ -285,13 +299,15 @@ nir_def *clampRead(const Call &c, Shape s, nir_def *slot, nir_def *coord, nir_de
 Value blockRead(const Call &c) {
     auto *b = c.b();
     const Shape s = shapeOf(c);
-    if (c.count() < 8 || s.cube() || s.multisampled() || s.buffer() || s.dim == GLSL_SAMPLER_DIM_3D) c.refuse();
+    if (c.count() < 7 || s.multisampled() || s.dim == GLSL_SAMPLER_DIM_3D) c.refuse();
     Operands o{c};
     nir_def *slot = o.slot();
     o.skip();                                         // read sampler
     nir_def *coordinate = texelCoordinate(c, s, o);
-    nir_def *offset = o.signedIndex();
-    coordinate = nir_iadd(b, coordinate, s.array ? append(b, offset, nir_imm_int(b, 0)) : offset);
+    if (s.dim == GLSL_SAMPLER_DIM_2D) {
+        nir_def *offset = o.signedIndex();
+        coordinate = nir_iadd(b, coordinate, s.array ? append(b, offset, nir_imm_int(b, 0)) : offset);
+    }
     nir_def *level = o.at + 4 < c.count() ? o.index() : nir_imm_int(b, 0);
     const uint64_t access = o.immediate();
     if (o.at + 3 != c.count()) c.refuse("has an unknown block layout");
@@ -301,7 +317,7 @@ Value blockRead(const Call &c) {
         return d ? d->getZExtValue() : 0;
     };
     const bool across = dim(0) == 2 && dim(1) == 1;
-    if (!across && !(dim(0) == 1 && dim(1) == 2 && s.dim == GLSL_SAMPLER_DIM_2D)) c.refuse("has an unsupported block size");
+    if (!across && !(dim(0) == 1 && dim(1) == 2 && (s.dim == GLSL_SAMPLER_DIM_2D || s.cube()))) c.refuse("has an unsupported block size");
     auto &ctx = c.call.getContext();
     llvm::Type *type = c.name.ends_with("f16") ? llvm::Type::getHalfTy(ctx) :
                        c.name.ends_with("f32") ? llvm::Type::getFloatTy(ctx) :
@@ -317,14 +333,19 @@ Value blockRead(const Call &c) {
     for (unsigned i = 0; i < 2; i++) {
         nir_def *pos = coordinate, *missing = nullptr;
         if (i) {
-            nir_def *step = s.dim == GLSL_SAMPLER_DIM_1D ? nir_imm_int(b, 1) : nir_imm_ivec2(b, across, !across);
-            pos = nir_iadd(b, pos, s.array ? append(b, step, nir_imm_int(b, 0)) : step);
+            nir_def *step = s.dim == GLSL_SAMPLER_DIM_1D || s.buffer() ? nir_imm_int(b, 1) : nir_imm_ivec2(b, across, !across);
+            pos = nir_iadd(b, pos, s.array || s.cube() ? append(b, step, nir_imm_int(b, 0)) : step);
         }
         pos = clampRead(c, s, slot, pos, level);
         nir_def *texel = nullptr;
-        if (access != readWrite || flags)
-            texel = emit(c, nir_texop_txf, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot),
-                         nir_tex_src_for_ssa(nir_tex_src_coord, pos), nir_tex_src_for_ssa(nir_tex_src_lod, level)}, false, 0, flags ? &missing : nullptr);
+        if (s.cube() && (access != readWrite || flags))
+            texel = readCube(c, s, slot, number, pos, level, flags ? &missing : nullptr);
+        else if (access != readWrite || flags) {
+            llvm::SmallVector<nir_tex_src, 3> src{nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot),
+                                                 nir_tex_src_for_ssa(nir_tex_src_coord, pos)};
+            if (!s.buffer()) src.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, level));
+            texel = emit(c, nir_texop_txf, s, number, src, false, 0, flags ? &missing : nullptr);
+        }
         if (access == readWrite) {
             const auto view = image(c, s, nir_iadd(b, slot, level), pos);
             texel = nir_image_heap_load(b, 4, 32, view.slot, view.coordinate, nir_imm_int(b, 0), nir_imm_int(b, 0),
@@ -356,7 +377,6 @@ Value read(const Call &c) {
     const auto number = numberOf(c, texelOf(c));
     const auto coded = c.t.codedTexture(c.operand(0));
     if (coded && (access == readWrite || number != nir_type_float || s.cube())) c.refuse("does not take textures of video or BGR10_XR");
-    if (s.cube() && access != readWrite) return withResidency(c, readCube(c, s, slot, number, o));
     nir_def *coordinate = texelCoordinate(c, s, o);
     if (current && !s.cube() && !s.multisampled() && !s.buffer() && o.at + 3 == c.count()) {
         if (!isZero(o.peek())) {
@@ -366,6 +386,10 @@ Value read(const Call &c) {
     }
     nir_def *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(b, 0), *missing = nullptr;
     if (current) coordinate = clampRead(c, s, slot, coordinate, s.multisampled() ? nir_imm_int(b, 0) : level);
+    if (s.cube() && access != readWrite) {
+        nir_def *color = readCube(c, s, slot, number, coordinate, level, asksForResidency(c) ? &missing : nullptr);
+        return withResidency(c, color, missing);
+    }
     llvm::SmallVector<nir_tex_src, 4> sources{nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_coord, coordinate)};
     if (s.multisampled()) sources.push_back(nir_tex_src_for_ssa(nir_tex_src_ms_index, level));
     else if (!s.buffer()) sources.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, level));
@@ -473,7 +497,9 @@ Value levelOfDetail(const Call &c) {
     auto *b = c.b();
     Shape s = shapeOf(c);
     Operands o{c};
-    nir_tex_src sources[] = {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, o.slot()), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, o.slot()), {}};
+    nir_tex_src sources[] = {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, o.slot()),
+                             nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.samplerSlot(o.peek(), false)), {}};
+    o.skip();
     s.array = false;
     sources[2] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_f2f32(b, o.next()));
     return {nir_channel(b, emit(c, nir_texop_lod, s, nir_type_float, sources), c.name.starts_with("calculate_clamped") ? 0 : 1)};

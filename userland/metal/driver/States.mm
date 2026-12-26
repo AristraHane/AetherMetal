@@ -93,12 +93,17 @@ static_assert(int(MTLSamplerMinMagFilterNearest) == VK_FILTER_NEAREST && int(MTL
         .lodBias = descriptor.lodBias,
     };
     _slot = adreno::reserveSampler(device->_gpu, _state);
+    if (_slot) {
+        if (_state.addressU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) _slot |= shader::samplerEdge(0);
+        if (_state.addressV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) _slot |= shader::samplerEdge(1);
+        if (_state.addressW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) _slot |= shader::samplerEdge(2);
+    }
     if (!_slot) logRefusal(@"out of memory for descriptors");
     return _slot ? self : nil;
 }
 
 - (void)dealloc {
-    if (_slot) adreno::releaseSlot(_device->_gpu, _slot);
+    if (_slot) adreno::releaseSlot(_device->_gpu, _slot & shader::samplerSlotMask);
     for (const Clamped &one : _clamped) adreno::releaseSlot(_device->_gpu, one.slot);
 }
 
@@ -115,7 +120,7 @@ static_assert(int(MTLSamplerMinMagFilterNearest) == VK_FILTER_NEAREST && int(MTL
         else logRefusal(@"out of memory for descriptors");
     }
     os_unfair_lock_unlock(&_lock);
-    return slot;
+    return slot ? slot | (_slot & ~shader::samplerSlotMask) : 0;
 }
 
 - (MTLResourceID)gpuResourceID { return {_slot}; }

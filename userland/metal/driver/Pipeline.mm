@@ -739,6 +739,7 @@ REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *
         if (error) *error = problem;
         return nil;
     }
+    _samples = key.samples;
     _tile = _stage.interface();
     _requiredThreads = MTLSizeMake(compiled.threads[0], compiled.threads[1], compiled.threads[2]);
     _threadgroupBytes = compiled.threadgroupBytes;

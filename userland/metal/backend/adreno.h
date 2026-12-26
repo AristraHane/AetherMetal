@@ -129,8 +129,10 @@ void dispatch(VkCommandBuffer, const Dispatch &);
 // Of InstanceRows: Instances writes what a build reads, UserIDs adds to the structure what the build left out. WIDTH is the number there
 // are at most. Matrix writes one matrix of three rows of 4 from one of Metal's.
 // Times turns WIDTH timestamps into nanoseconds, given TimeRows. Samples resolves depth and stencil, given SampleRows.
-enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples, Visibility, Serialize, Deserialize, Measure, Count };
+enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples, Visibility, Serialize, Deserialize, Measure, TileFloat, TileUInt, TileInt, Count };
 bool canConvert(Device *);                             // before convert; false when there is no memory for its pipelines
+VkPipeline tileRestore(Device *, VkFormat, uint32_t samples, Conversion);
+void restoreTile(Device *, VkCommandBuffer, VkPipeline, VkImageView, VkRect2D, uint64_t rows);
 void convert(Device *, VkCommandBuffer, Conversion, uint64_t rows, uint32_t width, uint32_t height);
 
 // The steps between the dispatches of a draw with object or mesh functions, given the address of its shader::MeshDraw. Prepare reads the

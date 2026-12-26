@@ -100,6 +100,7 @@ public:
     uint32_t tileWidth() const { return _tile[0]; }
     uint32_t tileHeight() const { return _tile[1]; }
     uint32_t samples() const { return _samples; }
+    uint32_t layers() const { return _layers; }
     const Attachment &color(unsigned i) const { return _color[i]; }
 
     // The shader, blend state and attachment fetches all use logical indices. Between parts of the pass,
@@ -124,9 +125,10 @@ public:
         _physical = next;
     }
 
-    // The buffer that keeps the imageblock which the application lays out itself with BYTES or fewer to a pixel; nil without memory.
+    // The buffer that keeps the imageblock which the application lays out itself with BYTES or fewer to a sample; nil without memory.
     AdrenoBuffer *_Nullable imageblock(AdrenoDevice *, uint32_t bytes);
     uint32_t imageblockBytes() const { return _blockBytes; }
+    uint32_t imageblockLayerStride() const { return _layerStride; }
     uint32_t imageblockPitch() const { return (_width + _tile[0] - 1) / _tile[0] * _tile[0]; }
 
 private:
@@ -157,7 +159,7 @@ private:
     uint32_t _colors = 0, _width = 0, _height = 0, _layers = 1;
     VkSampleCountFlagBits _samples = VK_SAMPLE_COUNT_1_BIT;
     AdrenoBuffer *_Nullable _visibility = nil;
-    uint32_t _tile[2] = {32, 32}, _blockBytes = 0;
+    uint32_t _tile[2] = {32, 32}, _blockBytes = 0, _layerStride = 0;
     AdrenoBuffer *_Nullable _imageblock = nil;
     bool _openGL = false, _turned = false;
     bool _begun = false, _split = false;               // a part of it is recorded, with more to come

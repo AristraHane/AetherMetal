@@ -83,6 +83,7 @@ struct State : Device {
     Jobs jobs;
     std::mutex conversionsMutex;
     VkPipeline conversions[size_t(Conversion::Count)] = {};                    // by Conversion
+    std::map<std::pair<VkFormat, uint32_t>, VkPipeline> tilePipelines;
     std::mutex meshStepsMutex;
     VkPipeline meshSteps[2] = {};                      // by MeshStep
     std::mutex commandStepMutex;
