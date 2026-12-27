@@ -57,7 +57,7 @@ public:
     };
     HazardTable() : _serial(nextSerial()) {}
 
-    State &operator[](Memory *memory) {
+    State &operator[](Memory *const &memory) {
         const uint64_t place = memory->_place.load(std::memory_order_relaxed);
         return place >> indexBits == _serial ? _entries[place & maxIndex].state : find(memory);
     }
@@ -136,7 +136,7 @@ public:
     void beginEncoder() { _encoder = ++_scope; }
 
     // Adds an access of the current scope, before its commands are recorded.
-    void access(Memory *memory, Units reads, Units writes) {
+    void access(Memory *const &memory, Units reads, Units writes) {
         State &state = _table[memory];
         if (!memory->_tracked && state.scope < _encoder) state.forget();
         state.everWritten |= writes != 0;

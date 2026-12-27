@@ -155,7 +155,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
     }
     if (_upkeep.lacksMemory()) [self failWithoutMemoryFor:@"arguments"];
     // From here until it is done, and no longer, or their owners would find no surface free for the next frame.
-    _hazards.forEach([&](AdrenoMemory *memory, bool) {
+    // The hazard entries own the memory through completion. Read each pointer in place.
+    _hazards.forEach([&](AdrenoMemory *const &memory, bool) {
         if (memory->_givenUp) [self failWithoutMemoryFor:@"a resource that was purgeable"];
         if (memory->_surface) IOSurfaceIncrementUseCount(memory->_surface);
     });

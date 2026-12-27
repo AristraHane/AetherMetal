@@ -110,7 +110,8 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
 
 // Each surface once.
 - (void)nameSurfacesOf:(AdrenoCommandBuffer *)commandBuffer in:(std::vector<adreno::SurfaceUse> &)uses {
-    const auto name = [&](AdrenoMemory *memory, bool written) {
+    // The hazard entry or the synchronous residency visitor holds the memory for this call.
+    const auto name = [&](AdrenoMemory *const &memory, bool written) {
         if (!memory->_surface) return;
         const auto known = std::ranges::find(uses, memory->_allocation.memory, &adreno::SurfaceUse::surface);
         if (known == uses.end()) uses.push_back({memory->_allocation.memory, written});

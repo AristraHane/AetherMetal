@@ -88,6 +88,10 @@ Its graphics list matched the 135 cases above in order. The default run skipped
 `metal4.serialization` and `metal4.tools`, require the test option for driver
 archives. The separate run enabled these probes without changing the reported GPU family.
 Twelve additional matrix checks passed on the same system device.
+The system run was repeated with the resource lifetime and tile scratch changes
+together. The default run passed 132 tests, the separate run passed all three
+skipped cases and all twelve matrix checks passed. Both memory kernel runs
+passed again. The timings below isolate each change in a separate build.
 
 These are results on specific hardware. They do not establish full Metal 4 conformance.
 
@@ -267,6 +271,58 @@ The sparse and clear cases improved in both run orders. The shared table took
 slightly longer in both orders. Combining samples from different cores reversed
 the result for that case. The table measures CPU encoding time for these cases
 only. The host test above checks correctness and does not reproduce the timing run.
+
+### Encoding and resource lifetimes
+
+The hazard table owns each allocation until completion. The access path and
+synchronous surface visitors now read a reference to the stored pointer.
+This avoids temporary Objective-C retains and releases. The earlier
+[stage argument test](#stage-arguments) used a different baseline.
+
+On the Adreno 840 device, two apps embedded the control and this change in
+isolation. Each run took nine measurements of 32 encodes after two warm-up
+batches. The first series alternated the two builds in the order
+`ABBABAABABBA`, the second in `BAABABBABAAB`. A is the control. The first cold
+pair is excluded. Within each adjacent pair of runs, we matched measurements
+on the same CPU core with similar calibration timing. Each column reports
+the median of the changes across five or six matched blocks. Submission and
+callbacks are outside the timed region.
+
+| Workload | First series, pairs | CPU time change | Second series, pairs | CPU time change |
+| --- | ---: | ---: | ---: | ---: |
+| Six buffers | 35 | −16.96% | 40 | −14.93% |
+| Four textures | 26 | −7.82% | 23 | −7.95% |
+| Sparse bindings at high indices | 12 | −6.44% | 23 | −7.51% |
+| Clearing high indices | 29 | −7.43% | 16 | −8.65% |
+| Table shared by vertex and fragment stages | 28 | −8.98% | 33 | −8.57% |
+
+Matching by CPU cluster gave the same direction in every case. Mixing
+cores without pairing changed the sign for the textures and shared table
+in the first series, and for clearing in the second. These measurements
+describe CPU encoding cost. Application frame time depends on other work too.
+
+### Reusing tile scratch storage
+
+Two successive multisample tile dispatches in one render encoder can now
+use the same private buffer if the previous write orders a read of a
+common attachment, the buffer fits, and no additional work or waits
+intervene. Each dispatch still expands and restores its samples. No storage
+is shared across encoders.
+
+With this change in isolation, a 517 × 299 target at 8× MSAA used
+16,220,160 fewer additional bytes at the second dispatch as reported by
+`currentAllocatedSize` (16,220,160 bytes before, zero after).
+All samples matched the reference in 18 warm measurements per build.
+The unpaired median CPU time for the second call fell from 950.86 µs to
+10.60 µs. In seven matched pairs on the same CPU core the median reduction
+was 933.65 µs for that call. These figures apply to this repeated dispatch
+and include CPU allocation work. GPU execution is timed separately.
+
+On a Mac, run `python3 -B tests/metal/run_tile_scratch.py`. The test compiles
+the allocation and publication code from RenderEncoder.mm with stand-in
+objects under ARC and the address and undefined behaviour sanitizers. It
+checks lifetime through submission, allocation failure, capacities, waits,
+layers and changes to the attachment set.
 
 ### Runtime byte counts
 

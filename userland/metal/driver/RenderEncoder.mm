@@ -72,6 +72,8 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
     bool _pipelineChanged;
     bool _mappingEnabled;
     RenderPass::ColorMap _requestedMap;
+    uint8_t _tileWrites;
+    uint32_t _queriesUsed;
     AdrenoRenderPipeline *__unsafe_unretained _fitted; // _pipeline, or it with room for the threadgroups of a mesh draw
     VkPipeline _bound;
     VkPrimitiveTopology _topology;
@@ -88,7 +90,7 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
     shader::View _views[shader::mostViews];
 
     VkQueryPool _queries;
-    uint32_t _queriesUsed;
+    AdrenoBuffer *__unsafe_unretained _tileScratch;    // held through completion by the same encoder's upkeep
     MTLVisibilityResultMode _queryMode;
 }
 
@@ -1199,6 +1201,14 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
         stripRows = std::min(rows, tiles / stripColumns);
         block.samplePitch = samples * stripColumns * width;
         planeBytes = stripRows * stripColumns * tileBytes;
+        // The previous restore already orders a new read of this attachment. Reuse only its storage:
+        // still expand every sample and track the scratch overwrite, just as for subsequent strips.
+        const uint8_t common = _tileWrites & pipeline->_usedColors;
+        if (!scratch && common && !_mappingEnabled && !_part->commandsMatter() && _part->waits.empty() &&
+            _tileScratch && _tileScratch->_length >= planeBytes * planes) {
+            AdrenoTexture *__unsafe_unretained texture = _pass->color(std::countr_zero(common)).texture;
+            if (texture && !texture->_copied) scratch = _tileScratch;
+        }
         if (!scratch) {
             scratch = [[AdrenoBuffer alloc] initWithDevice:_device length:planeBytes * planes options:MTLResourceStorageModePrivate];
             if (!scratch) return [_owner failWithoutMemoryFor:@"multisample tile samples"];
@@ -1330,6 +1340,8 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
         AdrenoBuffer *scratch = nil;
         for (NSUInteger i = layers.location; i < NSMaxRange(layers) && !self->_owner->_failure; ++i)
             [self recordTile:fitting threads:threads region:region layer:uint32_t(i) scratch:scratch];
+        self->_tileScratch = self->_owner->_failure ? nil : scratch;
+        self->_tileWrites = self->_tileScratch ? fitting->_writtenColors : 0;
     }];
 }
 

@@ -45,6 +45,8 @@ Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on 
 - **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)
 - The whole system runs on the driver: home screen, Control Center, Camera, Photos, Maps, Safari, video.
 - [Argument binding](docs/TESTING.md#stage-arguments) took 6.09% less CPU time for sparse high slots and 10.72% less for clearing them. A table shared by vertex and fragment stages took 0.87% more. Each result is the median of six paired changes on the same CPU core.
+- A [follow-up encoding test](docs/TESTING.md#encoding-and-resource-lifetimes) measured five workloads on matched CPU cores. Median CPU time per workload fell by 6.44% to 16.96% in one series and by 7.51% to 14.93% with the order reversed.
+- In the [8× MSAA tile test](docs/TESTING.md#reusing-tile-scratch-storage), a second dispatch in the same encoder reused 16,220,160 bytes of scratch storage. Its median CPU time fell from 950.86 to 10.60 µs at 517 × 299 pixels.
 - All 18 [memory kernels](docs/TESTING.md#runtime-byte-counts) passed in cold and warm runs. Sixteen use runtime byte counts for copy, fill or move operations.
 - Packing [FP16 matrix pairs](docs/TESTING.md#fp16-matrix-timing) reduced median GPU time by 0.11%, 1.48% and 4.40% for 1×1, 2×2 and 2×4 grids of 8×8 output tiles over six warm runs per compiler. Median CPU round trips changed by less than 0.2%.
 - Single precision reaches 1,074 GFLOPS, half precision 3,513; 1,775 M triangles/s; 42.9 Gpixel/s of fill, blended or not.
