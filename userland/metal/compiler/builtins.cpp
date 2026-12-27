@@ -449,12 +449,83 @@ Value coherentStore(const Call &c) {
     return {};
 }
 
+// Runtime lengths have no fixed array type. Copy whole aligned units, then
+// exactly the remaining bytes. An overlapping move takes its tail first
+// when the destination starts above the source.
+Value dynamicMemory(const Call &c, bool fill, bool move) {
+    if (c.count() != 4 || !c.call.getType()->isVoidTy() ||
+        !c.operand(3)->getType()->isIntegerTy(1) || c.immediate(3))
+        c.refuse("requires a nonvolatile memory operation");
+    auto space = [&](unsigned i) {
+        auto *type = c.operand(i)->getType();
+        if (!type->isPointerTy()) c.refuse("requires a pointer");
+        const unsigned s = type->getPointerAddressSpace();
+        if (s != Device && s != Private && s != Threadgroup && !(i == 1 && s == Constant))
+            c.refuse("has an unsupported memory address space");
+        return s;
+    };
+    const unsigned dst = space(0), src = fill ? dst : space(1);
+    if (fill && !c.operand(1)->getType()->isIntegerTy(8)) c.refuse("requires a byte value");
+    auto *extent = c.operand(2);
+    if (!extent->getType()->isIntegerTy(32) && !extent->getType()->isIntegerTy(64))
+        c.refuse("requires a 32- or 64-bit length");
+    // Metal commonly zero-extends a 32-bit length for llvm.memcpy.i64.
+    // Keep an actual 64-bit length intact, including its loop counter.
+    if (auto *z = dyn_cast<llvm::ZExtInst>(extent); z && z->getSrcTy()->isIntegerTy(32)) extent = z->getOperand(0);
+    auto *b = c.b();
+    nir_def *size = c.t.def(extent);
+    auto *zero = nir_imm_intN_t(b, 0, size->bit_size), *one = nir_imm_intN_t(b, 1, size->bit_size);
+    // Only the copy of immutable data can use reordered reads. No dynamic
+    // transfer can speculate about the validity of the very first byte.
+    const auto reads = gl_access_qualifier(fill || move ? 0 : c.t.access(c.operand(1), 1) & ~unsigned(ACCESS_CAN_SPECULATE));
+    auto alignment = [&](unsigned i) { return c.call.getParamAlign(i).valueOrOne().value(); };
+    unsigned bytes = unsigned(std::min<uint64_t>(4, alignment(0)));
+    if (!fill) bytes = unsigned(std::min<uint64_t>(bytes, alignment(1)));
+    nir_def *reverse = nullptr;
+    if (move && (src == dst || (src == Constant && dst == Device && c.def(1)->bit_size == 64)))
+        reverse = nir_ult(b, c.def(1), c.def(0));
+    auto transfer = [&](unsigned unit, nir_def *first, nir_def *end, nir_def *backwards) {
+        auto pointer = [&](unsigned i) {
+            auto *element = llvm::IntegerType::get(c.call.getContext(), 8 * unit);
+            auto *d = c.t.deref(c.operand(i), element, unit);
+            // A private scalar may be a member rather than an array.
+            return d->deref_type == nir_deref_type_cast ? d : nir_build_deref_cast(b, &d->def, d->modes, d->type, unit);
+        };
+        auto at = [&](nir_deref_instr *p, nir_def *index) {
+            return nir_build_deref_ptr_as_array(b, p, nir_u2uN(b, index, p->def.bit_size));
+        };
+        auto *to = pointer(0), *from = fill ? nullptr : pointer(1);
+        nir_def *pattern = nullptr;
+        if (fill) {
+            pattern = nir_u2uN(b, c.def(1), unit * 8);
+            if (unit > 1) pattern = nir_imul_imm(b, pattern, unit == 2 ? 0x0101 : 0x01010101);
+        }
+        c.t.each(first, end, one, [&](nir_def *index) {
+            if (backwards) index = nir_bcsel(b, backwards, nir_isub(b, nir_iadd_imm(b, end, -1), index), index);
+            auto *value = fill ? pattern : nir_load_deref_with_access(b, at(from, index), reads);
+            nir_store_deref(b, at(to, index), value, 1);
+        });
+    };
+    if (bytes == 1) transfer(1, zero, size, reverse);
+    else {
+        // Distinct pointers are at least one aligned unit apart. The partial
+        // tail is shorter than that, so its bytes never overlap one another.
+        auto *tail = nir_iand_imm(b, size, -int(bytes));
+        if (reverse) transfer(1, tail, nir_bcsel(b, reverse, size, tail), nullptr);
+        transfer(bytes, zero, nir_ushr_imm(b, size, bytes == 2 ? 1 : 2), reverse);
+        transfer(1, tail, reverse ? nir_bcsel(b, reverse, tail, size) : size, nullptr);
+    }
+    return {};
+}
+
 template <bool overlapping> Value copyMemory(const Call &c) {
+    if (!c.constant(2)) return dynamicMemory(c, false, overlapping);
     auto &m = llvm::cast<llvm::CallBase>(c.call);
     c.t.copy(c.operand(0), c.operand(1), c.immediate(2), m.getParamAlign(0).valueOrOne().value(), m.getParamAlign(1).valueOrOne().value(), overlapping);
     return {};
 }
 Value fillMemory(const Call &c) {
+    if (!c.constant(1) || !c.constant(2)) return dynamicMemory(c, true, false);
     c.t.fill(c.operand(0), c.immediate(1), c.immediate(2), llvm::cast<llvm::CallBase>(c.call).getParamAlign(0).valueOrOne().value());
     return {};
 }

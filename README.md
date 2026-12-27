@@ -39,10 +39,13 @@ Upstream at v0.15.0 (commit `99d7077`), and this repository:
 Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on a self-built XNU kernel:
 
 - **135 of 135 graphics tests passed** with the driver bundled in [`tests/app`](tests/app). No test failed or was skipped.
+- With the system driver, [132 graphics tests passed in the default run](docs/TESTING.md#results). The three skipped tests passed when run separately. All 12 matrix checks passed using the same system device.
 - All 26 [Metal 4 tests](docs/TESTING.md#metal-4) passed, including allocator reuse, specialised and stitched function archives, ray tracing after relocation, multisampled tile shading, inline tensors and three ML networks.
 - The [interface inventory](docs/TESTING.md#metal-4-interface-inventory) found 239 implementations and 39 inherited methods across 15 classes. It includes private selectors and does not measure full conformance.
 - **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)
 - The whole system runs on the driver: home screen, Control Center, Camera, Photos, Maps, Safari, video.
+- [Argument binding](docs/TESTING.md#stage-arguments) took 6.09% less CPU time for sparse high slots and 10.72% less for clearing them. A table shared by vertex and fragment stages took 0.87% more. Each result is the median of six paired changes on the same CPU core.
+- All 18 [memory kernels](docs/TESTING.md#runtime-byte-counts) passed in cold and warm runs. Sixteen use runtime byte counts for copy, fill or move operations.
 - Packing [FP16 matrix pairs](docs/TESTING.md#fp16-matrix-timing) reduced median GPU time by 0.11%, 1.48% and 4.40% for 1×1, 2×2 and 2×4 grids of 8×8 output tiles over six warm runs per compiler. Median CPU round trips changed by less than 0.2%.
 - Single precision reaches 1,074 GFLOPS, half precision 3,513; 1,775 M triangles/s; 42.9 Gpixel/s of fill, blended or not.
 

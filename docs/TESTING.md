@@ -78,7 +78,16 @@ game frame rates or compute benchmark scores.
 | --- | ---: | ---: | --- |
 | Xiaomi 17 Pro (SM8850, Adreno 840), iOS 27.2.1, bundled driver | 135 | 0 | 0 |
 | Metal 4 only, included in the iOS row above | 26 | 0 | 0 |
+| System device on the same phone, default run | 132 | 0 | 3 |
+| System device, separate run of the three skipped cases | 3 | 0 | 0 |
 | Metal 4 only, Mac with Apple's driver and `MTL_DEBUG_LAYER=1` | 23 | 0 | 0 |
+
+The system run used the default Metal device. The application did not bundle a driver.
+Its graphics list matched the 135 cases above in order. The default run skipped
+`atomic.64bit` because the test checks for Apple9. The other two cases,
+`metal4.serialization` and `metal4.tools`, require the test option for driver
+archives. The separate run enabled these probes without changing the reported GPU family.
+Twelve additional matrix checks passed on the same system device.
 
 These are results on specific hardware. They do not establish full Metal 4 conformance.
 
@@ -225,6 +234,54 @@ medians of per-round percentiles in microseconds and changes relative to A.
 CPU time includes encoding, submission and waiting for the completion handler. The largest
 GPU saving was about 63 µs per dispatch. The corresponding median CPU round trip fell by
 about 3 µs. These measurements cover only these matrix kernels on one device.
+
+## Resource binding and dynamic memory operations
+
+### Stage arguments
+
+On a Mac with Xcode, run the following command from the root of the repository.
+
+```sh
+python3 -B tests/metal/run_arguments.py
+```
+
+This CPU test compares the bindings in each stage with a reference after updates.
+It checks offsets, sparse bindings, cleared slots, imageblock records and object
+lifetimes under ARC. The fixture uses the driver's headers with stand-ins for
+GPU resources. It runs under AddressSanitizer and UndefinedBehaviorSanitizer.
+
+We timed five encoding workloads on one device. Each build ran once to warm up.
+The next twelve runs used the order ABBA BAAB ABBA. We paired runs in the same
+block and compared samples taken on the same CPU core. The table reports the
+median of six paired changes. A negative value means less CPU time per operation.
+
+| Workload | Same-core sample pairs | Median change |
+| --- | ---: | ---: |
+| Six buffers | 38 | −0.22% |
+| Four textures | 31 | −0.13% |
+| Sparse bindings at high indices | 24 | −6.09% |
+| Clearing high indices | 27 | −10.72% |
+| Table shared by vertex and fragment stages | 35 | +0.87% |
+
+The sparse and clear cases improved in both run orders. The shared table took
+slightly longer in both orders. Combining samples from different cores reversed
+the result for that case. The table measures CPU encoding time for these cases
+only. The host test above checks correctness and does not reproduce the timing run.
+
+### Runtime byte counts
+
+The compiler accepts a runtime byte count for AIR memory copying, filling and
+moving. The [offline test](../tests/metal/compiler/DYNAMIC_MEMORY.md) builds
+sixteen dynamic kernels and two fixed-length controls. With the previous compiler
+only the two controls compiled. All eighteen now compile.
+
+On a device, the test app bundled the candidate driver. A cold run and a warm
+run each executed 216 dispatches across the eighteen pipelines. Checks included
+zero-length operations, byte tails, transfers between address spaces, and moves
+with overlap in either direction. Both runs passed. The offline test stops at
+code generation. The same kernels also passed a cold and a warm run with the
+system device and no bundled driver, with 216 dispatches per run. These checks
+do not measure peak bandwidth.
 
 ## Tests without a GPU
 

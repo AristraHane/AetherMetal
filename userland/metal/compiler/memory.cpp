@@ -279,7 +279,7 @@ void Translator::repeat(unsigned count, llvm::function_ref<void(nir_def *)> body
 }
 
 void Translator::each(nir_def *first, nir_def *end, nir_def *step, llvm::function_ref<void(nir_def *)> body) {
-    auto *counter = nir_local_variable_create(impl, glsl_uint_type(), "counter");
+    auto *counter = nir_local_variable_create(impl, glsl_uintN_t_type(end->bit_size), "counter");
     nir_block *test = block(), *inside = block(), *after = block();
     nir_store_var(&b, counter, first, 1);
     nir_goto(&b, test);

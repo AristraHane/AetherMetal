@@ -23,17 +23,17 @@ class StageArguments {
 public:
     // The callers have put the objects in the command buffer's upkeep, so the table holds plain pointers.
     void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0) {
-        _buffers[index] = buffer ? BoundBuffer{buffer->_address + offset, buffer->_buffer, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
+        editBuffer(index) = buffer ? BoundBuffer{buffer->_address + offset, buffer->_buffer, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
         _changed = true;
     }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {
-        BoundBuffer &bound = _buffers[index];
+        BoundBuffer &bound = editBuffer(index);
         bound.address += offset - bound.offset;
         bound.offset = offset;
         _changed = true;
     }
     void setBytes(const Slice &slice, NSUInteger index, NSUInteger stride = 0) {
-        _buffers[index] = {slice.address, slice.buffer, slice.offset, nil, uint32_t(stride)};
+        editBuffer(index) = {slice.address, slice.buffer, slice.offset, nil, uint32_t(stride)};
         _changed = true;
     }
     // What a function takes in place of a buffer.
@@ -47,12 +47,37 @@ public:
     }
     // All that an argument table can hold, of OTHER; the threadgroup memory stays.
     void takeBindings(const StageArguments &other, Upkeep &upkeep) {
-        std::copy_n(other._buffers, 31, _buffers);
-        std::copy_n(other._textures, 128, _textures);
-        // The table may replace a binding as soon as the draw or dispatch is encoded.
-        for (AdrenoTexture *__unsafe_unretained texture : _textures)
-            if (texture) upkeep.retain(texture);
-        std::copy_n(other._slots, 128, _slots);
+        // Unedited slots stay zero. Visit both masks so that changing to a
+        // smaller table also overwrites the old high bindings with zeros.
+        std::copy_n(other._buffers, std::max(_bufferEnd, other._bufferEnd), _buffers);
+        _bufferEnd = other._bufferEnd;
+
+        const unsigned textures = std::max(_textureEnd, other._textureEnd);
+        if (textures) {
+            std::copy_n(other._textures, textures, _textures);
+            std::copy_n(other._slots, textures, _slots);
+            _textureEnd = other._textureEnd;
+            // The table may replace a binding as soon as the draw or dispatch is encoded.
+            // Keep the original ascending order, including across the two ranges.
+            for (unsigned i = 0; i < _textureEnd; ++i)
+                if (_textures[i]) upkeep.retain(_textures[i]);
+        }
+        if (_highBuffers | other._highBuffers | _textureBlocks | other._textureBlocks) {
+            forEachBit(unsigned(_highBuffers | other._highBuffers), [&](unsigned bit) {
+                _buffers[lowBuffers + bit] = other._buffers[lowBuffers + bit];
+            });
+            _highBuffers = other._highBuffers;
+            for (uint32_t mask = _textureBlocks | other._textureBlocks; mask; mask &= mask - 1) {
+                const unsigned first = unsigned(std::countr_zero(mask)) * texturesPerBlock;
+                std::copy_n(other._textures + first, texturesPerBlock, _textures + first);
+                std::copy_n(other._slots + first, texturesPerBlock, _slots + first);
+                // Keep a single retain loop even when the block size is constant.
+#pragma clang loop unroll(disable)
+                for (unsigned i = first; i < first + texturesPerBlock; ++i)
+                    if (_textures[i]) upkeep.retain(_textures[i]);
+            }
+            _textureBlocks = other._textureBlocks;
+        }
         std::copy_n(other._samplers, 16, _samplers);
         _coded = other._coded;
         // Pool IDs select the pool descriptor. Keep the view as well for hazard tracking and texture conversions.
@@ -67,12 +92,16 @@ public:
         _changed = true;
     }
     void setAddress(uint64_t address, AdrenoMemory *_Nullable memory, NSUInteger index) {
-        _buffers[index] = {address, VK_NULL_HANDLE, 0, memory, 0};
+        editBuffer(index) = {address, VK_NULL_HANDLE, 0, memory, 0};
         _changed = true;
     }
-    void setStride(NSUInteger stride, NSUInteger index) { _buffers[index].stride = uint32_t(stride); }
+    void setStride(NSUInteger stride, NSUInteger index) { editBuffer(index).stride = uint32_t(stride); }
     void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) {
         if (_poolEntries) [_poolEntries removeObjectForKey:@(index)];
+        if (index >= _textureEnd) {
+            if (index < lowTextures) _textureEnd = uint8_t(index + 1);
+            else _textureBlocks |= 1u << (index / texturesPerBlock);
+        }
         _textures[index] = texture;
         _slots[index] = 0;
         if (index < 64) {
@@ -173,14 +202,28 @@ private:
             });
     }
 
+    BoundBuffer &editBuffer(NSUInteger index) {
+        if (index >= _bufferEnd) {
+            if (index < lowBuffers) _bufferEnd = uint8_t(index + 1);
+            else _highBuffers |= uint16_t(1u << (index - lowBuffers));
+        }
+        return _buffers[index];
+    }
+
     BoundBuffer _buffers[31] = {};
     AdrenoTexture *__unsafe_unretained _Nullable _textures[128] = {};
     NSMutableDictionary<NSNumber *, AdrenoTextureViewSlot *> *_Nullable _poolEntries = nil;
     uint32_t _slots[128] = {};                          // of textures known by their names alone, which an argument table has
     uint32_t _samplers[16] = {};
     uint32_t _threadgroupBytes[31] = {};
+    static constexpr unsigned lowBuffers = 16, lowTextures = 16, texturesPerBlock = 4;
+    uint32_t _textureBlocks = 0;                      // edited groups above the low prefix
     uint64_t _coded = 0;
     bool _changed = true;
+    // End of each low prefix and individual high buffer slots. Nil bindings,
+    // direct descriptor IDs and stride-only edits participate in the same bookkeeping.
+    uint8_t _textureEnd = 0, _bufferEnd = 0;
+    uint16_t _highBuffers = 0;
 };
 
 NS_ASSUME_NONNULL_END
