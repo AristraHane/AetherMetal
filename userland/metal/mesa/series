@@ -43,3 +43,4 @@
 0045-nir-Allow-a-value-numbering-filter.patch
 0046-ir3-Schedule-sparse-reductions-and-texture-loops.patch
 0047-tu-Share-constant-records-across-render-stages.patch
+0048-ir3-Group-fragment-loop-exit-conditions.patch

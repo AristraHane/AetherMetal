@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ir3: Group fragment loop exit conditions on Gen8
+
+Recognize single-use Boolean trees and conditional induction steps.
+Keep loop-carried values live in the scheduling estimate for blocks
+that issue texel fetches. Preserve dependency edges.
+---
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1935,6 +1935,18 @@
+ 
+    if (s->info.stage == MESA_SHADER_FRAGMENT && so->compiler->gen == 8)
+       OPT(s, ir3_opt_conditional_alu);
++   if (s->info.stage == MESA_SHADER_FRAGMENT && so->compiler->gen == 8 &&
++       OPT(s, nir_shader_instructions_pass, ir3_fold_bounded_step,
++           nir_metadata_control_flow, NULL)) {
++      OPT(s, nir_opt_dce);
++      OPT(s, nir_opt_cse);
++   }
++   if (s->info.stage == MESA_SHADER_FRAGMENT && so->compiler->gen == 8 &&
++       so->compiler->has_branch_and_or &&
++       OPT(s, nir_shader_instructions_pass, ir3_expose_branch_negation,
++           nir_metadata_control_flow, NULL)) {
++      OPT(s, nir_opt_dce);
++   }
+    OPT(s, nir_opt_sink, nir_move_const_undef);
+ 
+    if (ir3_shader_debug & IR3_DBG_DISASM) {
+diff --git a/src/freedreno/ir3/ir3_nir_opt_control_flow.h b/src/freedreno/ir3/ir3_nir_opt_control_flow.h
+--- a/src/freedreno/ir3/ir3_nir_opt_control_flow.h
++++ b/src/freedreno/ir3/ir3_nir_opt_control_flow.h
+@@ -914,3 +914,170 @@
+    }
+    return false;
+ }
++
++struct ir3_branch_terms {
++   nir_def *values[12];
++   nir_def *inverted;
++   unsigned count;
++};
++
++/* Only flatten a single-use tree of the exact same one-bit operator.
++ * In particular, never collapse distinct swizzles of a vector comparison.
++ */
++static bool
++ir3_collect_branch_terms(struct ir3_branch_terms *terms, nir_def *v, nir_op op,
++                         unsigned depth)
++{
++   if (depth > ARRAY_SIZE(terms->values) ||
++       v->num_components != 1 || v->bit_size != 1)
++      return false;
++   nir_alu_instr *a = nir_def_as_alu_or_null(v);
++   if (a && a->op == op && list_is_singular(&v->uses)) {
++      return ir3_collect_branch_terms(terms, a->src[0].src.ssa, op, depth + 1) &&
++             ir3_collect_branch_terms(terms, a->src[1].src.ssa, op, depth + 1);
++   }
++   if (a && a->op == nir_op_inot && list_is_singular(&v->uses)) {
++      if (depth <= 1 || terms->inverted)
++         return false;
++      terms->inverted = v;
++      return true;
++   }
++   if (terms->count == ARRAY_SIZE(terms->values))
++      return false;
++   terms->values[terms->count++] = v;
++   return true;
++}
++
++static bool
++ir3_expose_branch_negation(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *a = nir_instr_as_alu(instr);
++   if ((a->op != nir_op_ior && a->op != nir_op_iand) ||
++       a->def.bit_size != 1 || a->def.num_components != 1 ||
++       !list_is_singular(&a->def.uses) || !nir_def_used_by_if(&a->def) ||
++       !ir3_has_loop_parent(instr->block))
++      return false;
++   struct ir3_branch_terms terms = {0};
++   if (!ir3_collect_branch_terms(&terms, &a->def, a->op, 0) ||
++       !terms.inverted || terms.count < 2)
++      return false;
++   nir_if *gate = nir_block_get_following_if(instr->block);
++   if (!gate || gate->condition.ssa != &a->def ||
++       !nir_block_ends_in_break(nir_if_first_then_block(gate)))
++      return false;
++   unsigned loads = 0;
++   nir_foreach_instr(item, instr->block) {
++      if (item->type != nir_instr_type_tex)
++         continue;
++      if (nir_instr_as_tex(item)->op != nir_texop_txf || ++loads > 1)
++         return false;
++   }
++   if (!loads)
++      return false;
++
++   /* Pair the simple integer tests first. Balance the rest without
++    * touching the comparisons or evaluating a floating-point inverse.
++    * get_branch_condition folds the final inot into the predicate bit.
++    */
++   nir_def *sorted[12];
++   unsigned front = 0, tail = terms.count;
++   for (unsigned j = 0; j < terms.count; ++j) {
++      nir_alu_instr *leaf = nir_def_as_alu_or_null(terms.values[j]);
++      if (leaf && (leaf->op == nir_op_ieq || leaf->op == nir_op_ine))
++         sorted[front++] = terms.values[j];
++   }
++   for (unsigned j = terms.count; j-- > 0;) {
++      nir_alu_instr *leaf = nir_def_as_alu_or_null(terms.values[j]);
++      if (!leaf || (leaf->op != nir_op_ieq && leaf->op != nir_op_ine))
++         sorted[--tail] = terms.values[j];
++   }
++   assert(front == tail);
++
++   b->cursor = nir_before_instr(instr);
++   unsigned n = terms.count;
++   while (n > 1) {
++      unsigned next = 0;
++      for (unsigned j = 0; j < n; j += 2) {
++         sorted[next++] = j + 1 < n ?
++            nir_build_alu2(b, a->op, sorted[j], sorted[j + 1]) : sorted[j];
++      }
++      n = next;
++   }
++   nir_def_replace(&a->def, nir_build_alu2(b, a->op, sorted[0], terms.inverted));
++   return true;
++}
++
++/* Let L = max(limit, 1). At entry, 0 <= x < L. The only backedge
++ * receives y = x + bool(hit) and requires !hit || y < limit.
++ * When !hit, y = x < L. When hit, 1 <= y <= L and y < limit iff
++ * y < L. Thus the test equals y != L, and the invariant is restored.
++ * No signed or unsigned addition overflows, including at the type max.
++ */
++static bool
++ir3_fold_bounded_step(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *gate = nir_instr_as_alu(instr);
++   if (gate->op != nir_op_ior || gate->def.bit_size != 1 ||
++       gate->def.num_components != 1 || !instr->block->cf_node.parent ||
++       instr->block->cf_node.parent->type != nir_cf_node_loop)
++      return false;
++   nir_loop *loop = nir_cf_node_as_loop(instr->block->cf_node.parent);
++   nir_block *head = nir_loop_first_block(loop);
++   nir_block *last = nir_loop_last_block(loop);
++   if (head != instr->block || nir_loop_has_continue_construct(loop) ||
++       nir_block_first_instr(last))
++      return false;
++   nir_if *exit = nir_block_get_following_if(head);
++   if (!exit || nir_cf_node_next(&exit->cf_node) != &last->cf_node)
++      return false;
++   nir_block *yes = nir_if_first_then_block(exit);
++   nir_block *no = nir_if_first_else_block(exit);
++   if (yes != nir_if_last_then_block(exit) || no != nir_if_last_else_block(exit) ||
++       !nir_block_ends_in_break(yes) || nir_block_first_instr(no))
++      return false;
++   nir_block *pre = nir_loop_predecessor_block(loop);
++   for (unsigned k = 0; k < 2; k++) {
++      nir_alu_instr *inv = nir_def_as_alu_or_null(gate->src[k].src.ssa);
++      nir_alu_instr *cmp = nir_def_as_alu_or_null(gate->src[1 - k].src.ssa);
++      if (!inv || inv->op != nir_op_inot || inv->def.num_components != 1 ||
++          !cmp || (cmp->op != nir_op_ilt && cmp->op != nir_op_ult) ||
++          cmp->def.num_components != 1)
++         continue;
++      nir_def *value = cmp->src[0].src.ssa;
++      nir_def *limit = cmp->src[1].src.ssa;
++      nir_def *x, *hit;
++      if (limit->num_components != 1 || limit->bit_size != 32 ||
++          nir_def_instr_type(limit) == nir_instr_type_undef ||
++          !ir3_single_increment(value, false, &x, &hit) || hit != inv->src[0].src.ssa ||
++          nir_def_block(value) != head || nir_def_block(x) != head ||
++          nir_def_instr_type(x) != nir_instr_type_phi)
++         continue;
++      unsigned mask = 0;
++      nir_foreach_phi_src(edge, nir_def_as_phi(x)) {
++         if (edge->pred == pre && nir_src_is_const(edge->src) && !nir_src_as_uint(edge->src))
++            mask |= 1;
++         else if (edge->pred == last && edge->src.ssa == value)
++            mask |= 2;
++         else
++            return false;
++      }
++      if (mask != 3 || ir3_implied_bool(exit->condition.ssa, false, &gate->def, 12) != 1)
++         continue;
++      nir_metadata_require(b->impl, nir_metadata_block_index | nir_metadata_dominance);
++      if (!nir_block_dominates(nir_def_block(limit), pre))
++         continue;
++
++      b->cursor = nir_after_block_before_jump(pre);
++      nir_def *floor = nir_imm_int(b, 1);
++      nir_def *cap = cmp->op == nir_op_ilt ? nir_imax(b, limit, floor)
++                                          : nir_umax(b, limit, floor);
++      b->cursor = nir_before_instr(instr);
++      nir_def_replace(&gate->def, nir_ine(b, value, cap));
++      return true;
++   }
++   return false;
++}
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -151,6 +151,7 @@
+     * If so, we should prioritize it when possible
+     */
+    bool kill_path;
++   bool loop_fetch;
+ 
+    /* This node represents a shader output.  A semi-common pattern in
+     * shaders is something along the lines of:
+@@ -673,7 +674,14 @@
+                          struct ir3_instruction *use)
+ {
+    foreach_ssa_use (other_use, instr) {
+-      if (other_use != use && !is_scheduled(other_use))
++      /* A loop-head phi was scheduled at block entry, but the value
++       * arriving on its backedge is still live at the end of this iteration.
++       * This affects the pressure estimate, never the DAG or dependency checks.
++       */
++      if (other_use != use &&
++          (!is_scheduled(other_use) ||
++           (other_use->opc == OPC_META_PHI &&
++            ((struct ir3_sched_node *)instr->data)->loop_fetch)))
+          return false;
+    }
+ 
+@@ -1311,6 +1319,20 @@
+          ctx->remaining_tex++;
+    }
+ 
++   if (ctx->compiler->gen == 8 && ctx->ir->type == MESA_SHADER_FRAGMENT &&
++       block->loop_depth && ctx->remaining_tex == 1 && !ctx->remaining_kills &&
++       terminator && (terminator->opc == OPC_BRAA || terminator->opc == OPC_BRAO)) {
++      bool fetch = false;
++      foreach_instr (instr, &ctx->unscheduled_list)
++         fetch |= instr->opc == OPC_ISAM;
++      if (fetch) {
++         foreach_instr (instr, &ctx->unscheduled_list) {
++            struct ir3_sched_node *n = instr->data;
++            n->loop_fetch = true;
++         }
++      }
++   }
++
+    /* First schedule all meta:input and meta:phi instructions, followed by
+     * tex-prefetch.  We want all of the instructions that load values into
+     * registers before the shader starts to go before any other instructions.

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 @hane.fly
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Run both render record and sparse fragment loop checks after ./build.py host."""
+"""Check render records, sparse reductions and loop branches after ./build.py host."""
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -23,10 +23,11 @@ def main():
             '-isystem.cache/ios/mesa/include', '-fsanitize=address,undefined',
             '-fno-sanitize-recover=all', HERE / 'replay_render_offsets.cpp', '-o', out / 'offsets')
         run(out / 'offsets')
-        run('clang', '-std=c11', *flags, *common, '-Wno-unused-function',
-            '-c', HERE / 'replay_sparse_reductions.c', '-o', out / 'test.o')
-        run('clang++', out / 'test.o', HOST / 'libturnip.a', '-lz', '-o', out / 'sparse')
-        run(out / 'sparse')
+        for name in ('sparse_reductions', 'loop_conditions'):
+            run('clang', '-std=c11', *flags, *common, '-Wno-unused-function',
+                '-c', HERE / f'replay_{name}.c', '-o', out / 'test.o')
+            run('clang++', out / 'test.o', HOST / 'libturnip.a', '-lz', '-o', out / name)
+            run(out / name)
 
 
 if __name__ == '__main__':

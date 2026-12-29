@@ -75,7 +75,7 @@ game frame rates or compute benchmark scores.
 ### Gen8 driver validation
 
 The 29 December 2026 run on Adreno 840 used the arm64e driver and compiler built from this repository
-through Mesa patch 0047. The system loaded both binaries without profiling. A separate test app used the
+through Mesa patch 0048. The system loaded both binaries without profiling. A separate test app used the
 system Metal device and enabled the optional family and archive probes. Its log contained **173 distinct
 passing cases**, zero failures and zero unsupported cases. Matching names against `tests/app` gives all
 135 graphics cases, including the 26 Metal 4 cases. The remaining 38 checks belong to the external
@@ -121,6 +121,33 @@ tail. A host interpreter compared the original and transformed NIR. The test exe
 132 eligible loops and 48 cases where the transformation must decline. All 5,016
 bitwise comparisons passed and all 184,290 checked reads stayed in bounds. These checks
 cover the synthetic inputs in the test. They do not measure GPU timing.
+
+The loop exit test builds NIR with signed and unsigned limits, swapped operands,
+different back edges, and Boolean trees with zero, one or two fetches. It checks
+30 accepted rewrites and 96 rejected candidates. The 200 value checks include
+limits at both integer maxima and truth tables for the regrouped branches.
+
+### Texture transfers
+
+For eligible single-level writable 2D images of at least 256 × 256 texels, the
+backend can choose a lossless GPU layout. CPU uploads and readbacks then use a
+staging buffer. The driver respects `allowGPUOptimizedContents` and only copies
+staged data back to the caller after a successful transfer.
+
+Run the standalone Metal test on a Mac with Xcode and a Metal device.
+
+```bash
+out=$(mktemp -d)
+xcrun clang++ -std=c++20 -fobjc-arc tests/metal/texture_transfers.mm \
+    -framework Foundation -framework Metal -o "$out/transfers"
+"$out/transfers"
+```
+
+The test writes a deterministic pattern to shared textures, reads it back, and
+checks each texel and the untouched padding. Its seven cases cover RGBA8 and
+RGBA16Float with GPU optimization enabled and disabled, plus three volume
+transfers including an R8 view. The Mac run checks the reference behavior on
+the system Metal device. It does not measure throughput.
 
 ### Results
 

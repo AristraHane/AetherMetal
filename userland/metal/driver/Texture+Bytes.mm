@@ -120,6 +120,8 @@
         return;
     }
     // The GPU's own layout: it moves the texels.
+    // A zero image pitch requests consecutive slices (including any row padding).
+    if (!bytesPerImage) bytesPerImage = bytesPerRow * rows;
     const NSUInteger imageBytes = rowBytes * rows;
     AdrenoBuffer *staging = [[AdrenoBuffer alloc] initWithDevice:_device
                                                           length:imageBytes * region.size.depth
@@ -133,11 +135,11 @@
     if (toTexture) forEachRow([&](char *texel, const char *line) { memcpy(texel, line, rowBytes); });
     const VkBufferImageCopy part = {.imageSubresource = layers, .imageOffset = offset, .imageExtent = extent};
     const VkImage image = _image;
-    [_device run:[&](VkCommandBuffer commands) {
+    const bool done = [_device run:[&](VkCommandBuffer commands) {
         if (toTexture) vkCmdCopyBufferToImage(commands, staging->_buffer, image, VK_IMAGE_LAYOUT_GENERAL, 1, &part);
         else vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_GENERAL, staging->_buffer, 1, &part);
     } on:_memory];
-    if (!toTexture) forEachRow([&](const char *texel, char *line) { memcpy(line, texel, rowBytes); });
+    if (done && !toTexture) forEachRow([&](const char *texel, char *line) { memcpy(line, texel, rowBytes); });
 }
 
 @end

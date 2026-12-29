@@ -252,6 +252,15 @@ adreno::SparseTile sparseTileOf(MTLPixelFormat pixelFormat, NSUInteger bytes) {
     _hostTransfer = !layout && !_copied && self.storageMode != MTLStorageModePrivate && self.storageMode != MTLStorageModeMemoryless &&
                     !may(_shape.usage, MTLTextureUsageRenderTarget) && _shape.samples == 1 &&
                     (_features & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
+    // Host transfers need CPU-decodable texels. Large writable 2D
+    // working images can use the backend's lossless layout instead.
+    // CPU reads and uploads then use the existing staging path.
+    if (_hostTransfer && _shape.optimizedContents && !_sparse && !_codedRows && !anyView &&
+        _shape.type == MTLTextureType2D && _shape.layers == 1 && _shape.levels == 1 &&
+        _shape.width >= 256 && _shape.height >= 256 && (usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        const auto &block = format::info(_shape.pixelFormat);
+        if (block.blockWidth == 1 && block.blockHeight == 1) _hostTransfer = false;
+    }
     if (_hostTransfer) usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
