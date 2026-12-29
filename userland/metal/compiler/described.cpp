@@ -159,6 +159,34 @@ nir_cursor behind(nir_deref_instr *table, nir_deref_instr *root) {
     return nir_after_instr(last);
 }
 
+
+// Canonicalize the arithmetic that describes a table before comparing
+// addresses. Do not move a load or change any of its access flags.
+bool entryArithmetic(nir_def *def, nir_block *first, int &steps) {
+    if (--steps < 0) return false;
+    auto *ins = nir_def_instr(def);
+    if (ins->block == first) return true;
+    if (ins->type == nir_instr_type_alu) {
+        auto *op = nir_instr_as_alu(ins);
+        if (op->op != nir_op_u2u64 && op->op != nir_op_iadd) return false;
+        for (unsigned i = 0; i < nir_op_infos[op->op].num_inputs; ++i)
+            if (!entryArithmetic(op->src[i].src.ssa, first, steps)) return false;
+        return true;
+    }
+    return ins->type == nir_instr_type_load_const;
+}
+
+void shareArithmetic(nir_def *def, nir_block *first) {
+    auto *ins = nir_def_instr(def);
+    if (ins->block == first) return;
+    if (ins->type == nir_instr_type_alu) {
+        auto *op = nir_instr_as_alu(ins);
+        for (unsigned i = 0; i < nir_op_infos[op->op].num_inputs; ++i)
+            shareArithmetic(op->src[i].src.ssa, first);
+    }
+    nir_instr_move(nir_after_block_before_jump(first), ins);
+}
+
 struct Read {
     nir_intrinsic_instr *load;
     nir_deref_instr *root;
@@ -177,6 +205,10 @@ void Translator::readParametersAhead() {
         if (i->type != nir_instr_type_intrinsic) continue;
         auto *load = nir_instr_as_intrinsic(i);
         if (load->intrinsic != nir_intrinsic_load_deref || !(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE)) continue;
+        if (nir_intrinsic_access(load) & ACCESS_IN_BOUNDS) {
+            nir_intrinsic_set_access(load, gl_access_qualifier(nir_intrinsic_access(load) & ~unsigned(ACCESS_IN_BOUNDS)));
+            continue;
+        }
         auto *place = nir_src_as_deref(load->src[0]);
         if (!nir_deref_mode_is(place, nir_var_mem_global)) continue;
         auto *root = rootOf(place);
@@ -240,6 +272,41 @@ void Translator::readThroughDescriptors() {
         written |= buffer;
         // Anything else that has an effect may be a write to who knows where.
         if (!buffer && !nir_intrinsic_has_semantic(use, NIR_INTRINSIC_SUBGROUP)) guess = false;
+    }
+
+
+    if (entry.stage == shader::Stage::Fragment) {
+        bool moved = false;
+        auto *first = nir_start_block(impl);
+        nir_foreach_block(block, impl) nir_foreach_instr(i, block) {
+            if (i->type != nir_instr_type_intrinsic || block == first) continue;
+            auto *load = nir_instr_as_intrinsic(i);
+            if (load->intrinsic != nir_intrinsic_load_deref || load->def.bit_size != 32 ||
+                (nir_intrinsic_access(load) & (fixedAccess | ACCESS_VOLATILE | ACCESS_ATOMIC |
+                                               ACCESS_COHERENT | ACCESS_NON_READABLE)) != fixedAccess) continue;
+            auto *place = nir_src_as_deref(load->src[0]);
+            auto *root = nir_deref_mode_is(place, nir_var_mem_global) ? rootOf(place) : nullptr;
+            int budget = 200;
+            if (!root || root->parent.ssa->bit_size != 64 || !sameForAll(root->parent.ssa, budget)) continue;
+            auto *table = arrayOf(place, root);
+            if (!table || tableBytes(table) > mostTables ||
+                !fieldFits(place, table, 4 * load->def.num_components)) continue;
+            auto share = [&](nir_def *v) {
+                int steps = 200;
+                if (nir_def_instr(v)->block != first && entryArithmetic(v, first, steps)) {
+                    shareArithmetic(v, first);
+                    moved = true;
+                }
+            };
+            share(root->parent.ssa);
+            for (auto *step = table; step != root; step = nir_deref_instr_parent(step))
+                if (isIndexed(step)) share(step->arr.index.ssa);
+        }
+        if (moved) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            NIR_PASS(_, shader, nir_opt_copy_prop);
+            NIR_PASS(_, shader, nir_opt_cse);
+        }
     }
 
     std::vector<Read> reads;

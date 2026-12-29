@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] tu: Check shared constants before linking compact render variants
+
+Validate the actual push ranges of both compiled shaders. Track live
+preamble intervals and retain the ordinary link for incompatible stages.
+---
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -746,6 +746,310 @@
+              : compiler->const_upload_unit;
+ }
+ 
++/* Static byte intervals [lo, hi) of actual preamble reads. */
++struct preamble_read {
++   nir_intrinsic_instr *load;
++   nir_def *value;
++   nir_def *base;
++   nir_def *index; /* original SSA, NULL for static copies */
++   uint32_t lo, hi; /* no padding */
++   /* Order of the first read with the same base and block. */
++   unsigned group;
++   unsigned order;
++};
++
++static bool
++get_preamble_read(nir_instr *instr, struct preamble_read *read)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++   uint32_t lo;
++   read->index = NULL;
++   if (!static_global_read(load, &lo)) {
++      /* A VS load already in the top-level preamble need not run early.
++       * Accept only exact, aligned, reorderable vec4s. The copy below
++       * preserves the original speculation restriction across the group.
++       */
++      if (nir_cf_node_get_function(&instr->block->cf_node)->function->shader->info.stage == MESA_SHADER_VERTEX &&
++          load->intrinsic == nir_intrinsic_load_global_offset &&
++          load->def.bit_size == 32 && load->def.num_components == 4 &&
++          load->src[0].ssa->bit_size == 64 && load->src[1].ssa->bit_size == 32 &&
++          load->src[1].ssa->num_components == 1 &&
++          nir_src_is_const(load->src[1]) && !nir_intrinsic_offset_shift(load)) {
++         enum gl_access_qualifier access = nir_intrinsic_access(load);
++         unsigned required = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
++         uint64_t sum = (uint64_t)nir_src_as_uint(load->src[1]) + nir_intrinsic_base(load);
++         if ((access & required) != required || sum >= (1u<<30) ||
++             !global_vec4_start(load, (uint32_t)sum) ||
++             (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_NON_READABLE | ACCESS_ATOMIC)))
++            return false;
++         lo = (uint32_t)sum;
++      } else {
++      /* Keep the entire 32-bit byte offset expression. Do not assume that
++       * positive iadd terms cannot wrap, or that two lanes are equal.
++       */
++      if (load->intrinsic != nir_intrinsic_load_global_offset ||
++          load->def.bit_size != 32 || load->def.num_components != 4 ||
++          load->src[0].ssa->bit_size != 64 || load->src[1].ssa->bit_size != 32 ||
++          load->src[1].ssa->num_components != 1 ||
++          nir_intrinsic_offset_shift(load) || nir_intrinsic_base(load) ||
++          nir_src_is_const(load->src[1]) || !global_vec4_start(load, 0))
++         return false;
++      enum gl_access_qualifier access = nir_intrinsic_access(load);
++      unsigned required = ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE | ACCESS_CAN_REORDER;
++      if ((access & required) != required ||
++          (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_NON_READABLE)))
++         return false;
++      read->index = load->src[1].ssa;
++      lo = 0;
++      }
++   }
++
++   read->load = load;
++   read->value = NULL;
++   read->base = load->src[0].ssa;
++   read->lo = lo;
++   read->hi = lo + load->def.num_components * 4;
++   return true;
++}
++
++static int
++compare_preamble_reads(const void *_a, const void *_b)
++{
++   const struct preamble_read *a = _a, *b = _b;
++   if (a->group != b->group)
++      return a->group < b->group ? -1 : 1;
++   if (a->lo != b->lo)
++      return a->lo < b->lo ? -1 : 1;
++   return a->order < b->order ? -1 : a->order > b->order;
++}
++
++/* Reads of the preamble itself can go straight to the const file too: what is
++ * read there needs no GPR, which the early preamble doesn't have, and no copy
++ * if the main shader wants just that value. Many small reads become a few
++ * blocks. "offset" and "end" are in bytes of the const file; returns how much
++ * of it has been used.
++ */
++static uint32_t
++lower_preamble_loads_to_const(nir_shader *nir, uint32_t offset, uint32_t end)
++{
++   nir_function_impl *main = nir_shader_get_entrypoint(nir);
++   if (!main->preamble)
++      return offset;
++
++   nir_function_impl *preamble = main->preamble->impl;
++   struct util_dynarray reads;
++   util_dynarray_init(&reads, NULL);
++
++   nir_foreach_block (block, preamble) {
++      /* Blocks are read where their first part was. */
++      if (block->cf_node.parent->type != nir_cf_node_function)
++         continue;
++
++      nir_foreach_instr (instr, block) {
++         struct preamble_read read;
++         if (!get_preamble_read(instr, &read))
++            continue;
++
++         if (read.index && nir->info.stage != MESA_SHADER_VERTEX &&
++             nir->info.stage != MESA_SHADER_FRAGMENT)
++            continue;
++
++         read.order = util_dynarray_num_elements(&reads, struct preamble_read);
++         read.group = read.order;
++         util_dynarray_foreach (&reads, struct preamble_read, other) {
++            if (other->base == read.base && other->index == read.index &&
++                other->load->instr.block == read.load->instr.block) {
++               read.group = other->group;
++               break;
++            }
++         }
++         util_dynarray_append(&reads, read);
++      }
++   }
++
++   unsigned count = util_dynarray_num_elements(&reads, struct preamble_read);
++   struct preamble_read *list = util_dynarray_begin(&reads);
++   if (count)
++      qsort(list, count, sizeof(*list), compare_preamble_reads);
++
++   nir_builder _b = nir_builder_create(preamble);
++   nir_builder *b = &_b;
++
++   for (unsigned first = 0, next; first < count; first = next) {
++      uint32_t lo = list[first].lo, hi = list[first].hi;
++      struct preamble_read *earliest = &list[first];
++
++      /* Only the aligned, contiguous union of actual reads. In particular,
++       * never round down the start or include a hole or partial last vec4.
++       */
++      next = first + 1;
++      if (!global_vec4_start(earliest->load, lo) || offset % 16 || offset >= end)
++         continue;
++
++      uint32_t size = 0;
++      for (unsigned i = first; i < count; i++) {
++         if (list[i].group != list[first].group || list[i].lo > hi)
++            break;
++         hi = MAX2(hi, list[i].hi);
++         if (hi - lo > 256 * 16 || hi - lo > end - offset)
++            break;
++         if ((hi - lo) % 16 == 0) {
++            size = hi - lo;
++            next = i + 1;
++         }
++      }
++      if (!size)
++         continue;
++
++      for (unsigned i = first + 1; i < next; i++) {
++         if (list[i].order < earliest->order)
++            earliest = &list[i];
++      }
++      b->cursor = nir_before_instr(&earliest->load->instr);
++      nir_def *base = earliest->base;
++      unsigned start = lo;
++      if (earliest->index || start >= 4096) {
++         nir_def *add = earliest->index ? earliest->index : nir_imm_int(b, start);
++         nir_def *base_lo = nir_unpack_64_2x32_split_x(b, base);
++         nir_def *base_hi = nir_unpack_64_2x32_split_y(b, base);
++         base_lo = nir_iadd(b, base_lo, add);
++         base_hi = nir_iadd(b, base_hi, nir_b2i32(b, nir_ult(b, base_lo, add)));
++         base = nir_pack_64_2x32_split(b, base_lo, base_hi);
++         start = 0;
++      }
++
++      bool spec = true;
++      for (unsigned i = first; i < next; ++i)
++         spec &= !!(nir_intrinsic_access(list[i].load) & ACCESS_CAN_SPECULATE);
++      nir_copy_global_to_uniform_ir3(b, base, .access = spec ? ACCESS_CAN_SPECULATE : 0,
++                                     .base = start, .range_base = offset / 4,
++                                     .range = size / 16);
++
++      for (unsigned i = first; i < next; i++) {
++         nir_def *def = &list[i].load->def;
++         b->cursor = nir_before_instr(&list[i].load->instr);
++         list[i].value =
++            nir_load_const_ir3(b, def->num_components, 32, nir_imm_int(b, 0),
++                               .base = (offset + list[i].lo - lo) / 4);
++      }
++
++      offset += size;
++   }
++
++   /* An address can depend on another read, so they had to stay until now. */
++   for (unsigned i = 0; i < count; i++) {
++      if (list[i].value)
++         nir_def_replace(&list[i].load->def, list[i].value);
++   }
++
++   /* Keep the generated SSA definitions until rewrites finish.
++    * What the preamble would only copy is there already. */
++   nir_foreach_block (block, preamble) {
++      nir_foreach_instr_safe (instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++
++         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
++         if (store->intrinsic != nir_intrinsic_store_preamble)
++            continue;
++
++         nir_def *def = store->src[0].ssa;
++         unsigned parts = def->bit_size / 32;
++         if (parts == 0 || (parts == 2 && def->num_components != 1))
++            continue;
++
++         unsigned where = 0;
++         bool found = true;
++         for (unsigned i = 0; i < def->num_components * parts && found; i++) {
++            nir_scalar s = nir_scalar_chase_movs(
++               nir_get_scalar(def, parts == 2 ? 0 : i));
++            if (parts == 2) {
++               if (!nir_scalar_is_alu(s) ||
++                   nir_scalar_alu_op(s) != nir_op_pack_64_2x32_split) {
++                  found = false;
++                  break;
++               }
++               s = nir_scalar_chase_alu_src(s, i);
++               s = nir_scalar_chase_movs(s);
++            }
++            if (!nir_scalar_is_intrinsic(s) ||
++                nir_scalar_intrinsic_op(s) != nir_intrinsic_load_const_ir3) {
++               found = false;
++               break;
++            }
++            nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
++            if (!nir_src_is_const(load->src[0])) {
++               found = false;
++               break;
++            }
++            bool generated = false;
++            for (unsigned j = 0; j < count; j++)
++               generated |= list[j].value == s.def;
++            if (!generated) {
++               found = false;
++               break;
++            }
++            unsigned at = nir_intrinsic_base(load) +
++                          nir_src_as_uint(load->src[0]) + s.comp;
++            if (i == 0)
++               where = at;
++            found = at == where + i;
++         }
++         if (!found)
++            continue;
++
++         /* Do not replace differently-shaped or partially overlapping uses. */
++         const unsigned slot = nir_intrinsic_base(store);
++         const unsigned words = def->num_components * parts;
++         nir_foreach_block (consumer_block, main) {
++            nir_foreach_instr (use, consumer_block) {
++               if (use->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_instr *load = nir_instr_as_intrinsic(use);
++               if (load->intrinsic != nir_intrinsic_load_preamble)
++                  continue;
++               const unsigned at = nir_intrinsic_base(load);
++               unsigned width = load->def.num_components * (load->def.bit_size == 64 ? 2 : 1);
++               if (at < slot + words && slot < at + width &&
++                   (at != slot || load->def.bit_size != def->bit_size ||
++                    load->def.num_components != def->num_components))
++                  found = false;
++            }
++         }
++         if (!found)
++            continue;
++
++         nir_builder m = nir_builder_create(main);
++         nir_foreach_block (main_block, main) {
++            nir_foreach_instr_safe (use, main_block) {
++               if (use->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_instr *load = nir_instr_as_intrinsic(use);
++               if (load->intrinsic != nir_intrinsic_load_preamble ||
++                   nir_intrinsic_base(load) != nir_intrinsic_base(store))
++                  continue;
++               m.cursor = nir_before_instr(use);
++               nir_def *value =
++                  nir_load_const_ir3(&m, load->def.num_components * parts, 32,
++                                     nir_imm_int(&m, 0), .base = where);
++               if (parts == 2)
++                  value = nir_pack_64_2x32(&m, value);
++               nir_def_replace(&load->def, value);
++            }
++         }
++         nir_instr_remove(instr);
++      }
++   }
++
++   util_dynarray_fini(&reads);
++   nir_progress(true, preamble, nir_metadata_control_flow);
++   nir_progress(true, main, nir_metadata_control_flow);
++   return offset;
++}
++
+ /* Lowering to ldg to ldg.k + const uses the same infrastructure as lowering UBO
+  * loads, but must be done separately because the analysis and transform must be
+  * done in the same pass and we cannot reuse the main variant analysis for the
+@@ -824,6 +1128,12 @@
+    }
+ 
+    uint32_t used = global_offset + align(state.size, 16);
++   if (nir->info.stage == MESA_SHADER_VERTEX) {
++      uint32_t end =
++         lower_preamble_loads_to_const(nir, used, global_offset + max_upload);
++      progress |= end != used;
++      used = end;
++   }
+    if (!v->binning_pass) {
+       ir3_const_alloc(&ir3_const_state_mut(v)->allocs, IR3_CONST_ALLOC_GLOBAL,
+                       DIV_ROUND_UP(used - global_offset, 16), 1);
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2388,6 +2388,31 @@
+    link->constlen = v->constlen;
+ }
+ 
++#if !TU_HAS_COMPILER
++extern "C" bool tu_can_link_draw_records(const void *vertex, const void *fragment, uint32_t vertex_bytes, uint32_t fragment_bytes);
++extern "C" bool tu_can_link_draw_records(const void *vertex, const void *fragment, uint32_t vertex_bytes, uint32_t fragment_bytes)
++{
++   const auto *vs = static_cast<const struct tu_shader *>(vertex);
++   const auto *fs = static_cast<const struct tu_shader *>(fragment);
++   if (!vs || (!fs && fragment_bytes) || !(vertex_bytes || fragment_bytes) ||
++       (vertex_bytes && (vertex_bytes > 64 || (vertex_bytes & 15))) ||
++       (fragment_bytes && (fragment_bytes > 128 || (fragment_bytes & 15))))
++      return false;
++   auto matches = [](const struct tu_shader *s, mesa_shader_stage stage,
++                     uint32_t expected) {
++      if (!s || !s->variant || s->variant->type != stage)
++         return false;
++      const auto &p = s->const_state.push_consts;
++      if (p.lo_dwords) return false;
++      if (!expected && p.type == IR3_PUSH_CONSTS_NONE && !p.dwords) return true;
++      return p.type == IR3_PUSH_CONSTS_SHARED_PREAMBLE &&
++             p.dwords == (expected ? expected / 4 : 4);
++   };
++   return matches(vs, MESA_SHADER_VERTEX, vertex_bytes ? vertex_bytes + 32 : 0) &&
++          (!fs || matches(fs, MESA_SHADER_FRAGMENT, fragment_bytes ? fragment_bytes + 96 : 0));
++}
++#endif
++
+ template <chip CHIP>
+ static void
+ tu_emit_program_state(struct tu_cs *sub_cs,
+@@ -2434,6 +2459,9 @@
+       }
+    }
+ 
++#if !TU_HAS_COMPILER
++   unsigned shared_preamble_words = 0;
++#endif
+    for (unsigned i = 0; i < ARRAY_SIZE(variants); i++) {
+       if (!variants[i])
+          continue;
+@@ -2450,6 +2478,17 @@
+       if (push_consts->type == IR3_PUSH_CONSTS_SHARED ||
+           push_consts->type == IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
+          prog->shared_consts = *push_consts;
++#if !TU_HAS_COMPILER
++         // Independently compiled stages may declare different lengths of the
++         // same shared prefix. SP_SHARED_CONSTANT_GFX is one common upload.
++         if (push_consts->type == IR3_PUSH_CONSTS_SHARED_PREAMBLE &&
++             !push_consts->lo_dwords) {
++            shared_preamble_words = MAX2(shared_preamble_words, push_consts->dwords);
++            prog->shared_consts.dwords = shared_preamble_words;
++         } else {
++            shared_preamble_words = 0;
++         }
++#endif
+       }
+ 
+       if (variants[i]->info.uses_ray_intersection)

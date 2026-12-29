@@ -37,6 +37,36 @@ public:
         editBuffer(index) = {slice.address, slice.buffer, slice.offset, nil, uint32_t(stride), 0};
         _changed = true;
     }
+    // Keep a small CPU copy of the newest by-value binding. Take the prefix
+    // from the caller once, then write it to the upload slice. Never read write-combined memory.
+    void setInlineBytes(Upkeep &upkeep, const void *data, NSUInteger length, NSUInteger index, NSUInteger stride = 0) {
+        Slice slice = upkeep.allocate(length);
+        const unsigned bytes = unsigned(std::min<NSUInteger>(length, sizeof _byValue));
+        if (bytes) {
+            memcpy(_byValue, data, bytes);
+            memcpy(slice.contents, _byValue, bytes);
+        }
+        if (length > bytes)
+            memcpy(static_cast<uint8_t *>(slice.contents) + bytes, static_cast<const uint8_t *>(data) + bytes, length - bytes);
+        setBytes(slice, index, stride);
+        _valueSlot = unsigned(index);
+        _valueBytes = bytes;
+    }
+
+    template <class Plan, size_t N>
+    bool inlineOffsets(const Plan &plan, uint32_t buffers, uint32_t (&words)[N]) const {
+        if (!plan.count) {
+            if (!plan.valid(buffers)) return false;
+            for (uint32_t left = buffers; left; left &= left - 1)
+                if (!_buffers[std::countr_zero(left)].address) return false;
+            return true;
+        }
+        if (!_valueBytes || _valueSlot != plan.slot || !plan.valid(buffers) ||
+            _buffers[_valueSlot].memory || !_buffers[_valueSlot].handle) return false;
+        for (uint32_t left = buffers; left; left &= left - 1)
+            if (!_buffers[std::countr_zero(left)].address) return false;
+        return plan.fill(_byValue, _valueBytes, words);
+    }
     // What a function takes in place of a buffer.
     void setTextureSlot(uint32_t slot, NSUInteger index, AdrenoTextureViewSlot *_Nullable entry = nil) {
         setTexture(nil, index);
@@ -48,6 +78,7 @@ public:
     }
     // All that an argument table can hold, of OTHER; the threadgroup memory stays.
     void takeBindings(const StageArguments &other, Upkeep &upkeep) {
+        _valueBytes = 0;
         // Unedited slots stay zero. Visit both masks so that changing to a
         // smaller table also overwrites the old high bindings with zeros.
         std::copy_n(other._buffers, std::max(_bufferEnd, other._bufferEnd), _buffers);
@@ -131,12 +162,15 @@ public:
     // Writes a record and returns its address.
     uint64_t write(Upkeep &upkeep, const StageInterface &stage, const shader::Grid *_Nullable grid, uint32_t threadgroupStart,
                    const shader::TessellationFactors *_Nullable factors = nullptr, uint64_t meshDraw = 0,
-                   const shader::Imageblock *_Nullable imageblock = nullptr) {
+                   const shader::Imageblock *_Nullable imageblock = nullptr,
+                   const uint32_t *_Nullable indices = nullptr, uint32_t indexBytes = 0, void *_Nullable direct = nullptr) {
         const shader::Arguments &arguments = stage.arguments;
         const uint32_t bytes = arguments.bytes();
         _changed = false;
         if (!bytes) return 0;
-        const Slice record = upkeep.allocate(bytes);
+        const uint32_t suffix = (bytes + 15u) & ~15u;
+        const Slice record = direct ? Slice{direct, 0, VK_NULL_HANDLE, 0} :
+                                     upkeep.allocate(indexBytes ? suffix + indexBytes : bytes);
         auto *address = static_cast<uint64_t *>(record.contents);
         forEachBit(arguments.buffers, [&](unsigned i) { *address++ = _buffers[i].address; });
         auto *word = reinterpret_cast<uint32_t *>(address);
@@ -167,6 +201,7 @@ public:
         if (arguments.imageblock && imageblock) memcpy(contents + arguments.imageblockOffset(), imageblock, sizeof *imageblock);
         if (arguments.readsGrid) memcpy(contents + arguments.gridOffset(), grid, sizeof *grid);
         if (factors) memcpy(contents + arguments.factorsOffset(), factors, sizeof *factors);
+        if (indexBytes) memcpy(contents + suffix, indices, indexBytes);
         return record.address;
     }
 
@@ -229,6 +264,7 @@ private:
     }
 
     BoundBuffer &editBuffer(NSUInteger index) {
+        if (index == _valueSlot) _valueBytes = 0;
         if (index >= _bufferEnd) {
             if (index < lowBuffers) _bufferEnd = uint8_t(index + 1);
             else _highBuffers |= uint16_t(1u << (index - lowBuffers));
@@ -236,6 +272,8 @@ private:
         return _buffers[index];
     }
 
+    unsigned _valueSlot = 0, _valueBytes = 0;
+    uint8_t _byValue[64] = {};
     BoundBuffer _buffers[31] = {};
     AdrenoTexture *__unsafe_unretained _Nullable _textures[128] = {};
     NSMutableDictionary<NSNumber *, AdrenoTextureViewSlot *> *_Nullable _poolEntries = nil;

@@ -53,6 +53,8 @@ struct MeshStage {
 @public
     VkPipeline _pipeline;
     StageInterface _vertex, _fragment;
+    shader::render_offsets::Plan _indexPlan, _fragmentPlan;
+    VkPipeline _indexPipeline;
     MTLRenderPipelineReflection *_Nullable _reflection4;
     MTL4PipelineDescriptor *_Nullable _descriptor4;     // before specialization
     MTL4RenderPipelineDynamicLinkingDescriptor *_Nullable _linking4;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Pipeline.h"
 #include "PipelineVariants.h"
+extern "C" bool tu_can_link_draw_records(const void *vertex, const void *fragment, uint32_t vertex_bytes, uint32_t fragment_bytes);
+extern "C" uint32_t adreno_direct_layout_capacity(void);
 #import "CommandBuffer.h"
 #import "FunctionTables.h"
 #import "Metal4.h"
@@ -43,11 +45,30 @@ public:
             _samplers.push_back(slot);
             _interface.constantSamplers[i] = slot;
         }
+        if (((compiled->key.stage == shader::Stage::Vertex && !compiled->key.tessellation.vertices) ||
+             (compiled->key.stage == shader::Stage::Fragment && !compiled->arguments.imageblock &&
+              !compiled->arguments.codedTextures)) &&
+            compiled->key.amplification <= 1 && (compiled->assumes & shader::render_offsets::extension) &&
+            _code.size() == 1 && left >= sizeof _indices) {
+            // A missing, stale or incomplete optional trailer leaves the ordinary shader in service.
+            memcpy(&_indices, code, sizeof _indices);
+            if (_indices.valid(compiled->arguments.buffers) && _indices.codeBytes <= left - sizeof _indices &&
+                _indices.pushed(compiled->key.stage == shader::Stage::Fragment, compiled->arguments.bytes()) &&
+                !compiled->key.tile && !compiled->key.meshed && !compiled->arguments.tessellated &&
+                (!compiled->arguments.buffers || compiled->arguments.bytes() > sizeof(uint64_t)) &&
+                !compiled->arguments.meshes && !compiled->arguments.readsGrid && !compiled->arguments.threadgroupBuffers &&
+                !compiled->arguments.imageblock && !compiled->arguments.codedTextures && !compiled->arguments.writtenBuffers &&
+                !compiled->arguments.writtenTextures[0] && !compiled->arguments.writtenTextures[1])
+                _indexed = adreno::loadShader(gpu, {code + sizeof _indices, _indices.codeBytes});
+        }
         _interface.arguments = compiled->arguments;
         _interface.imageblockBytes = compiled->imageblockBytes;
         return !_code.empty();
     }
+    const shader::render_offsets::Plan &indices() const { return _indices; }
+    adreno::ShaderCode *indexed() const { return _indexed; }
     ~LoadedStage() {
+        if (_indexed) adreno::freeShader(_gpu, _indexed);
         for (adreno::ShaderCode *one : _code) adreno::freeShader(_gpu, one);
         for (uint32_t slot : _samplers) adreno::releaseSlot(_gpu, slot);
     }
@@ -61,6 +82,8 @@ private:
     std::vector<adreno::ShaderCode *> _code;
     std::vector<uint32_t> _samplers;
     StageInterface _interface = {};
+    shader::render_offsets::Plan _indices{};
+    adreno::ShaderCode *_indexed = nullptr;
 };
 
 VkPipelineShaderStageCreateInfo stageInfo(const adreno::ShaderLink &link, VkShaderStageFlagBits stage) {
@@ -471,11 +494,31 @@ uint32_t encodedDraws() { return drawsEncoded; }
         .pDynamicState = &dynamic,
         .layout = _device->_gpu->layout,
     };
-    return vkCreateGraphicsPipelines(_device->_gpu->handle, VK_NULL_HANDLE, 1, &info, nullptr, &_pipeline) == VK_SUCCESS;
+    if (vkCreateGraphicsPipelines(_device->_gpu->handle, VK_NULL_HANDLE, 1, &info, nullptr, &_pipeline) != VK_SUCCESS)
+        return false;
+    auto *vs = _vertexStage.indexed();
+    auto *fs = fragment && _views == 1 && !first && _vertexStage.parts() == 1 && stageCount == 2 ?
+        _fragmentStage.indexed() : nullptr;
+    const auto vertexBytes = vs ? _vertexStage.indices().pushed(false, vertex.arguments.bytes()) : 0;
+    const auto fragmentBytes = fs ? _fragmentStage.indices().pushed(true, fragment->arguments.bytes()) : 0;
+    if ((vs || fs) && _views == 1 && !first && _vertexStage.parts() == 1 && stageCount == (fragment ? 2u : 1u) &&
+        (!vs || vertexBytes) && (!fs || fragmentBytes) && adreno_direct_layout_capacity() == 224 &&
+        tu_can_link_draw_records(vs ? vs : links[0].shader, fs ? fs : fragment ? links[1].shader : nullptr,
+                                 vertexBytes, fragmentBytes)) {
+        if (vs) links[0] = adreno::link(vs);
+        if (fs) links[1] = adreno::link(fs);
+        VkPipeline fast = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(_device->_gpu->handle, VK_NULL_HANDLE, 1, &info, nullptr, &fast) == VK_SUCCESS) {
+            _indexPipeline = fast;
+            if (vs) _indexPlan = _vertexStage.indices();
+            if (fs) _fragmentPlan = _fragmentStage.indices();
+        }
+    }
+    return true;
 }
 
 - (void)dealloc {
-    for (VkPipeline one : {_pipeline, _object.pipeline, _mesh.pipeline})
+    for (VkPipeline one : {_pipeline, _indexPipeline, _object.pipeline, _mesh.pipeline})
         if (one) vkDestroyPipeline(_device->_gpu->handle, one, nullptr);
 }
 

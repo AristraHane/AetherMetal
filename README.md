@@ -40,6 +40,7 @@ Measured on one device, a Xiaomi 17 Pro (SM8850, Adreno 840) with iOS 27.2.1 on 
 
 - **All 135 graphics cases passed on the system driver** in the [latest device run](docs/TESTING.md#gen8-driver-validation). The run enabled the optional probes. An earlier run with the driver bundled in [`tests/app`](tests/app) also passed all 135.
 - On Adreno 840 the driver groups constant loads, reuses sampler descriptors, and emits vertex state only for explicitly bound slots. It keeps suitable transient render targets in tile memory. The compiler preserves signed buffer offsets and the accumulation order of strict matrix operations.
+- For eligible draws the compiler and driver share offsets from short inline buffers. The compiler can also test several entries of a sparse loop together while preserving the original accumulation order. See the [render compiler checks](docs/TESTING.md#render-compiler-checks).
 - All 26 [Metal 4 tests](docs/TESTING.md#metal-4) passed, including allocator reuse, specialised and stitched function archives, ray tracing after relocation, multisampled tile shading, inline tensors and three ML networks.
 - The [interface inventory](docs/TESTING.md#metal-4-interface-inventory) found 239 implementations and 39 inherited methods across 15 classes. It includes private selectors and does not measure full conformance.
 - **70 of 70 OpenGL ES tests** pass. (That application is not in this repository yet.)

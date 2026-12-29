@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] nir: Let a caller restrict equivalent values during GCM
+
+Keep the original entry point and policies for current callers.
+The optional callback only narrows the pairs eligible for merging.
+---
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -7241,6 +7241,10 @@
+ bool nir_opt_fragdepth(nir_shader *shader);
+ 
+ bool nir_opt_gcm(nir_shader *shader, bool value_number);
++/* Restrict value numbering to eligible expression pairs. A null
++ * callback permits all pairs compatible with ordinary GCM. */
++bool nir_opt_gcm_filtered(nir_shader *shader,
++                          bool (*merge)(const nir_instr *, const nir_instr *));
+ 
+ bool nir_opt_idiv_const(nir_shader *shader, unsigned min_bit_size);
+ 
+diff --git a/src/compiler/nir/nir_opt_gcm.c b/src/compiler/nir/nir_opt_gcm.c
+--- a/src/compiler/nir/nir_opt_gcm.c
++++ b/src/compiler/nir/nir_opt_gcm.c
+@@ -1716,7 +1716,8 @@
+ }
+ 
+ static bool
+-opt_gcm_impl(nir_shader *shader, nir_function_impl *impl, bool value_number)
++opt_gcm_impl(nir_shader *shader, nir_function_impl *impl,
++             bool (*merge)(const nir_instr *, const nir_instr *))
+ {
+    nir_metadata_require(impl, nir_metadata_block_index |
+                               nir_metadata_dominance |
+@@ -1765,7 +1766,7 @@
+ 
+    /* Perform (at least some) Global Value Numbering (GVN).
+     *
+-    * We perform full GVN when `value_number' is true.  This can be too
++    * We perform full GVN when no merge filter is given.  This can be too
+     * aggressive, moving values far away and extending their live ranges,
+     * so we don't always want to do it.
+     *
+@@ -1781,7 +1782,7 @@
+          continue;
+ 
+       if (nir_instr_set_add_or_rewrite(&gvn_set, instr, NULL, NULL,
+-                                       value_number ? NULL : weak_gvn)) {
++                                       merge)) {
+          state.progress = true;
+          nir_instr_remove(instr);
+       }
+@@ -1830,13 +1831,20 @@
+ }
+ 
+ bool
++nir_opt_gcm_filtered(nir_shader *shader,
++                     bool (*merge)(const nir_instr *, const nir_instr *))
++{
++   bool progress = false;
++
++   nir_foreach_function_impl(impl, shader) {
++      progress |= opt_gcm_impl(shader, impl, merge);
++   }
++
++   return progress;
++}
++
++bool
+ nir_opt_gcm(nir_shader *shader, bool value_number)
+ {
+-   bool progress = false;
+-
+-   nir_foreach_function_impl(impl, shader) {
+-      progress |= opt_gcm_impl(shader, impl, value_number);
+-   }
+-
+-   return progress;
+-}
++   return nir_opt_gcm_filtered(shader, value_number ? NULL : weak_gvn);
++}

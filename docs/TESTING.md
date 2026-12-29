@@ -75,7 +75,7 @@ game frame rates or compute benchmark scores.
 ### Gen8 driver validation
 
 The 29 December 2026 run on Adreno 840 used the arm64e driver and compiler built from this repository
-through Mesa patch 0044. The system loaded both binaries without profiling. A separate test app used the
+through Mesa patch 0047. The system loaded both binaries without profiling. A separate test app used the
 system Metal device and enabled the optional family and archive probes. Its log contained **173 distinct
 passing cases**, zero failures and zero unsupported cases. Matching names against `tests/app` gives all
 135 graphics cases, including the 26 Metal 4 cases. The remaining 38 checks belong to the external
@@ -90,6 +90,7 @@ Run these checks on the Mac after building the host compiler.
 
 ```bash
 python3 -B build.py host lab
+JOBS=1 python3 -B tests/metal/compiler/run_render_checks.py
 JOBS=1 python3 -B tests/metal/compiler/run_signed_offsets.py
 JOBS=1 python3 -B tests/metal/compiler/run_arithmetic.py
 JOBS=1 python3 -B tests/metal/compiler/run_simd_copy.py
@@ -105,6 +106,21 @@ bound partway through its allocation. The arithmetic test covered 52 floating-po
 integer words and eight invalid indices. Replay verified 12,600 SIMD copies and 210,432 matrices.
 All 18 memory kernels compiled. The optional software Vulkan dispatch test skipped because this host
 does not have `gpu.so`.
+
+### Render compiler checks
+
+For some draws, the encoder can derive offsets from an inline buffer at encoding time.
+It stores the results in the shared constant record for the vertex and fragment stages.
+The ordinary shader remains available if the buffer is too long, a field is missing or
+the offsets wrap within a group. The host checks use AddressSanitizer and
+UndefinedBehaviorSanitizer for 560 offset cases and additional record boundary tests.
+
+For sparse reductions over immutable data, the compiler can test a group of entries
+together. It visits the matches in their original order, with a scalar loop for the
+tail. A host interpreter compared the original and transformed NIR. The test exercised
+132 eligible loops and 48 cases where the transformation must decline. All 5,016
+bitwise comparisons passed and all 184,290 checked reads stayed in bounds. These checks
+cover the synthetic inputs in the test. They do not measure GPU timing.
 
 ### Results
 

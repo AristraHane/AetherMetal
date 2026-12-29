@@ -3,6 +3,7 @@
 // digest is part of Metal's cache identity, so a change here empties every shader cache.
 #pragma once
 #include <bit>
+#include <cstring>
 #include <stdint.h>
 #include <type_traits>
 #include <vulkan/vulkan_core.h>
@@ -342,5 +343,63 @@ struct CompiledStage {
     uint32_t asksSize;                                 // compute: it asks for the size of a threadgroup, which nothing here fixes
     uint32_t codeBytes[3];                             // vertex, then tessellation control and evaluation; mesh, then the generated vertex; or the one stage
 };
+
+// Optional render variant payload. The ordinary stage stays first in the cache.
+namespace render_offsets {
+
+constexpr unsigned maxGroups = 8;
+constexpr unsigned keptBytes = 64;  // One CPU cache line. A longer parameter remains valid for normal GPU use.
+constexpr uint32_t version = 0x33695856;  // VXi3: record stored in shared constants
+constexpr uint32_t extension = 1u << 31;  // Render stages only. Standard codeBytes is left unchanged.
+
+struct Group {
+    uint32_t byte;   // Immutable u32 field in the captured parameter.
+    uint32_t first;  // Smallest unsigned displacement in expressions of the form field + displacement.
+    uint32_t span;   // Largest displacement minus first.
+};
+
+struct Plan {
+    uint32_t tag = version, codeBytes = 0, slot = 0, count = 0;
+    Group groups[maxGroups]{};
+
+    bool valid(uint32_t buffers) const {
+        if (!count) return tag == version && !slot;
+        if (tag != version || slot >= 31 || !(buffers & (1u << slot)) || !count || count > maxGroups) return false;
+        for (unsigned i = 0; i < count; ++i)
+            if (groups[i].byte > keptBytes - sizeof(uint32_t) || groups[i].span > 4095u ||
+                groups[i].first > UINT32_MAX - groups[i].span) return false;
+        return true;
+    }
+
+    uint32_t bytes() const { return ((count + 3u) & ~3u) * sizeof(uint32_t); }
+
+    uint32_t pushed(bool fragment, uint32_t width) const {
+        const uint32_t limit = fragment ? 128u : 64u;
+        if (tag != version || !codeBytes || !width || width > limit || count > maxGroups) return 0;
+        const uint32_t packet = ((width + 15u) & ~15u) + bytes();
+        return packet > limit ? 0u : packet;
+    }
+
+    // The original arithmetic is u32 addition before conversion to a 64-bit byte displacement.
+    // Wrapping up to the first term is fine. Wrapping between fields needs the ordinary shader.
+    bool fill(const uint8_t *data, unsigned available, uint32_t (&out)[maxGroups]) const {
+        if (!data || !count || count > maxGroups || available > keptBytes) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto &g = groups[i];
+            if (g.byte > available || available - g.byte < sizeof(uint32_t)) return false;
+            uint32_t value;
+            std::memcpy(&value, data + g.byte, sizeof(value));
+            const uint32_t start = value + g.first;
+            if (start > UINT32_MAX - g.span) return false;
+            out[i] = start;
+        }
+        for (unsigned i = count; i < maxGroups; ++i) out[i] = 0;
+        return true;
+    }
+};
+
+static_assert(sizeof(Group) == 12 && sizeof(Plan) == 16 + 12 * maxGroups && std::is_trivially_copyable_v<Plan>);
+
+}  // namespace render_offsets
 
 }  // namespace shader

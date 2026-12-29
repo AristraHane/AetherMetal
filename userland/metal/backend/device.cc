@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "device.h"
 
+extern "C" uint32_t adreno_direct_layout_capacity(void);
+extern "C" uint32_t adreno_direct_layout_capacity(void) { return 224u; }
+
 namespace adreno {
 
 static bool makeDevice(Device *d) {
@@ -55,7 +58,8 @@ static bool makeLayout(Device *d) {
     VkDescriptorSetLayout set;
     if (vkCreateDescriptorSetLayout(d->handle, &setInfo, nullptr, &set) != VK_SUCCESS)
         return false;
-    const VkPushConstantRange constants = {VK_SHADER_STAGE_ALL, 0, shader::viewOffset + sizeof(shader::View)};
+    static_assert(shader::viewOffset + sizeof(shader::View) <= 32);
+    const VkPushConstantRange constants = {VK_SHADER_STAGE_ALL, 0, adreno_direct_layout_capacity()};
     const VkPipelineLayoutCreateInfo info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &set,
                                              .pushConstantRangeCount = 1, .pPushConstantRanges = &constants};
     const bool made = vkCreatePipelineLayout(d->handle, &info, nullptr, &d->layout) == VK_SUCCESS;

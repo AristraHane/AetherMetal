@@ -11,6 +11,46 @@ using llvm::cast, llvm::dyn_cast, llvm::isa;
 
 namespace {
 
+
+// An unconditional load from a later field proves that the intervening
+// bytes belong to the same allocation, provided the common base and both
+// constant offsets come from inbounds GEPs. No other SSA pointer is a
+// witness, even when it happens to have the same type.
+uint64_t coveredField(const llvm::LoadInst &load, const llvm::DataLayout &layout) {
+    const auto *p = load.getPointerOperand();
+    const auto &entry = load.getFunction()->getEntryBlock();
+    if (&entry == load.getParent() || !load.isSimple() || load.getType()->isAggregateType() ||
+        load.getType()->isPointerTy() || layout.getIndexTypeSizeInBits(p->getType()) != 64) return 0;
+    const uint64_t width = layout.getTypeStoreSize(load.getType());
+    if (!width || width > 16) return 0;
+
+    llvm::APInt delta(64, 0);
+    const auto *object = p->stripAndAccumulateConstantOffsets(layout, delta, false);
+    const auto *source = llvm::dyn_cast<llvm::GEPOperator>(object);
+    if (!source || !source->isInBounds() || source->getPointerAddressSpace() != load.getPointerAddressSpace() ||
+        delta.isNegative() || delta.getZExtValue() > 65536) return 0;
+    uint64_t alignment = 0;
+    unsigned limit = 1024;
+    for (const auto &instr : entry) {
+        if (!limit--) break;
+        const auto *witness = llvm::dyn_cast<llvm::LoadInst>(&instr);
+        if (!witness || !witness->isSimple() || witness->getPointerAddressSpace() != load.getPointerAddressSpace() ||
+            witness->getType()->isAggregateType() || witness->getAlign().value() < 4) continue;
+        llvm::APInt tail(64, 0);
+        const auto *start = witness->getPointerOperand()->stripAndAccumulateConstantOffsets(layout, tail, false);
+        if (start != object || tail.isNegative() || tail.getZExtValue() > 65536) continue;
+        const uint64_t displacement = tail.getZExtValue() - delta.getZExtValue();
+        const auto proven = llvm::commonAlignment(witness->getAlign(), displacement);
+        if (proven.value() < 4) continue;
+        const uint64_t extent = layout.getTypeStoreSize(witness->getType());
+        if (extent <= 16 && tail.getZExtValue() + extent >= delta.getZExtValue() + width) {
+            alignment = std::max<uint64_t>(alignment, std::min(load.getAlign(), proven).value());
+            if (alignment == load.getAlign().value()) return alignment;
+        }
+    }
+    return alignment;
+}
+
 unsigned memberCount(llvm::Type *type) { return type->isStructTy() ? type->getStructNumElements() : type->getArrayNumElements(); }
 llvm::Type *memberType(llvm::Type *type, unsigned i) { return type->isStructTy() ? type->getStructElementType(i) : type->getArrayElementType(); }
 
@@ -489,7 +529,17 @@ Value Translator::instruction(const llvm::Instruction &i) {
     case I::Load: {
         auto &l = cast<llvm::LoadInst>(i);
         if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
-        return load(deref(l.getPointerOperand(), t, l.getAlign().value()), t, access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | (l.isVolatile() ? ACCESS_VOLATILE : 0));
+        unsigned flags = access(l.getPointerOperand(), layout.getTypeStoreSize(t));
+        uint64_t alignment = l.getAlign().value();
+        if ((entry.stage == shader::Stage::Fragment || entry.stage == shader::Stage::Compute) &&
+            l.getFunction() == entry.function &&
+            l.getPointerAddressSpace() == Constant && !(flags & ACCESS_CAN_SPECULATE)) {
+            if (uint64_t proven = coveredField(l, layout)) {
+                alignment = proven;
+                flags |= ACCESS_CAN_SPECULATE | ACCESS_IN_BOUNDS;
+            }
+        }
+        return load(deref(l.getPointerOperand(), t, alignment), t, flags | (l.isVolatile() ? ACCESS_VOLATILE : 0));
     }
     case I::Store: {
         auto &s = cast<llvm::StoreInst>(i);

@@ -76,6 +76,10 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
     uint32_t _queriesUsed;
     AdrenoRenderPipeline *__unsafe_unretained _fitted; // _pipeline, or it with room for the threadgroups of a mesh draw
     VkPipeline _bound;
+    uint32_t _indices[shader::render_offsets::maxGroups];
+    uint32_t _indexBytes;
+    uint32_t _fragmentIndices[shader::render_offsets::maxGroups];
+    uint32_t _fragmentBytes;
     VkPrimitiveTopology _topology;
     StageArguments _vertex, _fragment, _object, _mesh, _tile;
     uint64_t _records[2];                              // the last addresses of _vertex and _fragment in GPU memory
@@ -306,6 +310,7 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
     AdrenoRenderPipeline *next = (AdrenoRenderPipeline *)pipeline;
     if (next == _pipeline) return;
     _upkeep->retain(next);
+    _indexBytes = _fragmentBytes = 0;
     _pipeline = next;
     _pipelineChanged = true;
 }
@@ -455,7 +460,7 @@ static void bindIndices(VkCommandBuffer commands, const AdrenoBuffer *index, VkD
         for (NSUInteger i = 0; i < range.length; i++) [self set##NAME##Buffer:buffers[i] offset:offsets[i] atIndex:range.location + i]; \
     }                                                                                                                                 \
     - (void)set##NAME##Bytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {                                \
-        TABLE.setBytes(_upkeep->copy(bytes, length), index);                                                                     \
+        TABLE.setInlineBytes(*_upkeep, bytes, length, index);                                                                     \
     }                                                                                                                                 \
     - (void)set##NAME##Texture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {                                                    \
         AdrenoTexture *bound = (AdrenoTexture *)texture;                                                                              \
@@ -556,7 +561,7 @@ STAGE(Fragment, _fragment)
         [self setVertexBuffer:buffers[i] offset:offsets[i] attributeStride:strides[i] atIndex:range.location + i];
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
-    _vertex.setBytes(_upkeep->copy(bytes, length), index, stride);
+    _vertex.setInlineBytes(*_upkeep, bytes, length, index, stride);
 }
 
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)stride {
@@ -594,6 +599,19 @@ STAGE(Fragment, _fragment)
     [self useArgumentsOf:table stage:stage unit:unit];
     shader::Imageblock block = {};
     if (stage.arguments.imageblock && ![self describeImageblock:block for:stage by:unit]) return;
+    const bool fragment = unit == UnitFragment;
+    const uint32_t length = fragment ? _fragmentBytes : _indexBytes;
+    if (length) {
+        // Stack scratch replaces only the immutable argument record, never a bound buffer.
+        alignas(16) unsigned char packet[128]{};
+        const auto &plan = fragment ? _pipeline->_fragmentPlan : _pipeline->_indexPlan;
+        table.write(*_upkeep, stage, nullptr, 0, factors, 0, &block,
+                    fragment ? _fragmentIndices : _indices, plan.bytes(), packet);
+        vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL,
+                           fragment ? 96u : 32u, length, packet);
+        _records[fragment] = 0;
+        return;
+    }
     const uint64_t record = table.write(*_upkeep, stage, nullptr, 0, factors, 0, &block);
     _records[unit == UnitFragment] = record;
     vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, offset, sizeof record, &record);
@@ -645,6 +663,11 @@ STAGE(Fragment, _fragment)
 // Binds PIPELINE and the arguments of its fragment function.
 - (bool)bind:(AdrenoRenderPipeline *)pipeline __attribute__((objc_direct)) {
     if (_mappingEnabled && ![self mapOutputsFor:_pipeline]) return false;
+    if ((_indexBytes || _fragmentBytes) &&
+        (pipeline != _pipeline || pipeline->_mesh.pipeline || !pipeline->_indexPipeline)) {
+        _indexBytes = _fragmentBytes = 0;
+        _pipelineChanged = true;
+    }
     if (!_pipelineChanged && pipeline == _fitted && !_fragment.changed()) {
         [_programCapture recordPipeline:_bound computeType:nil];
         return true;
@@ -652,11 +675,23 @@ STAGE(Fragment, _fragment)
     // The fragment function is compiled for the textures that hold codes.
     AdrenoRenderPipeline *fitting = [pipeline pipelineForCodedTextures:_fragment.coded(pipeline->_fragment.arguments) in:_owner];
     if (!fitting) return false;
-    [_programCapture recordPipeline:fitting->_pipeline computeType:nil];
+    // A coded-texture variant or a mesh always uses the ordinary vertex path.
+    // Binding a mesh or a specialized pipeline can bypass the ordinary
+    // draw selector. Never apply a stale packet length to a new interface.
+    if ((_indexBytes || _fragmentBytes) &&
+        (fitting != _pipeline ||
+         _indexBytes != fitting->_indexPlan.pushed(false, fitting->_vertex.arguments.bytes()) ||
+         _fragmentBytes != fitting->_fragmentPlan.pushed(true, fitting->_fragment.arguments.bytes()))) {
+        _indexBytes = _fragmentBytes = 0;
+        _pipelineChanged = true;
+    }
+    const VkPipeline selected = (_indexBytes || _fragmentBytes) && fitting == _pipeline && fitting->_indexPipeline ?
+        fitting->_indexPipeline : fitting->_pipeline;
+    [_programCapture recordPipeline:selected computeType:nil];
     _fitted = pipeline;
-    if (fitting->_pipeline != _bound) {
-        vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
-        _bound = fitting->_pipeline;
+    if (selected != _bound) {
+        vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, selected);
+        _bound = selected;
     }
     [self writeArgumentsOf:_fragment
                      stage:fitting->_fragment
@@ -680,9 +715,26 @@ STAGE(Fragment, _fragment)
 
 // Everything a draw needs besides itself; false when it cannot be drawn.
 - (bool)prepareToDraw:(const Topology &)topology __attribute__((objc_direct)) {
+    return [self prepareToDraw:topology inlineVertex:true];
+}
+
+- (bool)prepareToDraw:(const Topology &)topology inlineVertex:(bool)allow __attribute__((objc_direct)) {
     if (!_pipeline || _pipeline->_mesh.pipeline) {
         [_owner fail:_pipeline ? @"a draw of vertices with a mesh pipeline" : @"a draw without a render pipeline"];
         return false;
+    }
+    const bool fast = allow && _pipeline->_indexPipeline && !_mappingEnabled &&
+        _fragment.coded(_pipeline->_fragment.arguments) == _pipeline->_fragment.arguments.codedTextures &&
+        (!_pipeline->_indexPlan.codeBytes ||
+          _vertex.inlineOffsets(_pipeline->_indexPlan, _pipeline->_vertex.arguments.buffers, _indices)) &&
+        (!_pipeline->_fragmentPlan.codeBytes ||
+          _fragment.inlineOffsets(_pipeline->_fragmentPlan, _pipeline->_fragment.arguments.buffers, _fragmentIndices));
+    const uint32_t bytes = fast ? _pipeline->_indexPlan.pushed(false, _pipeline->_vertex.arguments.bytes()) : 0;
+    const uint32_t fsBytes = fast ? _pipeline->_fragmentPlan.pushed(true, _pipeline->_fragment.arguments.bytes()) : 0;
+    if (_indexBytes != bytes || _fragmentBytes != fsBytes) {
+        _fragmentBytes = fsBytes;
+        _pipelineChanged = true;
+        _indexBytes = bytes;
     }
     if (![self bind:_pipeline]) return false;
     if (_pipelineChanged || _vertex.changed()) {
@@ -1100,7 +1152,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
             patch.fetched = commands->_inheritsBuffers ? 0 : pipeline->_vertexBuffers.used & ((1u << commands->_bufferCounts[0]) - 1);
             if (patch.settable[0] || patch.fetched) _vertex.rewrite();
             if (patch.settable[1]) _fragment.rewrite();
-            if (![self prepareToDraw:topologies[std::countr_zero(variants) % primitives]]) return;
+            if (![self prepareToDraw:topologies[std::countr_zero(variants) % primitives] inlineVertex:false]) return;
             if (patch.fetched) {
                 if (pipeline->_vertexBuffers.dynamicStrides) logRefusal(@"a vertex stride of its own in an indirect command buffer");
                 const uint32_t buffers = std::popcount(patch.fetched);
@@ -1158,6 +1210,7 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     else if (![commands executeRange:range inRenderEncoder:self]) [self refuse:@selector(executeCommandsInBuffer:withRange:)];
     _vertex = vertex;
     _fragment = fragment;
+    _indexBytes = _fragmentBytes = 0;
     _pipeline = pipeline;
     _pipelineChanged = true;
 }
@@ -1371,6 +1424,9 @@ static void drawLoop(VkCommandBuffer commands, Upkeep &upkeep, NSUInteger count,
     _part = _ownPart.get();
     _commands = _part->commands = _pass->beginPart(_device->_gpu);
     _upkeep->retain(_commands);
+    // A new secondary command buffer has no inherited argument registers.
+    _indexBytes = _fragmentBytes = 0;
+    _records[0] = _records[1] = 0;
     _bound = VK_NULL_HANDLE;
     _fitted = nil;
     _pipelineChanged = true;
