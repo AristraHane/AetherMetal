@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ir3: Defer costly conditions in pure fragment reductions
+
+Build the candidate mask with the cheaper side of a conjunction.
+Evaluate the remaining condition before each selected contribution.
+Only split a bounded expression over reorderable immutable loads and
+preserve the sequence of reductions and floating-point controls.
+---
+diff --git a/src/freedreno/ir3/ir3_nir_sparse_reductions.h b/src/freedreno/ir3/ir3_nir_sparse_reductions.h
+--- a/src/freedreno/ir3/ir3_nir_sparse_reductions.h
++++ b/src/freedreno/ir3/ir3_nir_sparse_reductions.h
+@@ -9,6 +9,8 @@
+    nir_loop *loop;
+    nir_block *head;
+    nir_if *gate;
++   nir_def *necessary;
++   nir_def *remaining;
+    nir_def *limit;
+    nir_def *index;
+    struct {
+@@ -186,6 +188,74 @@
+ }
+ 
+ 
++/* A subset of the ordinary grouped reduction. The first test only
++ * rejects lanes. Candidates still need the other test before any hit
++ * work. Account for shared expressions once per side and once in all.
++ */
++struct ir3_scan_slice {
++   nir_def *alu[40];
++   unsigned count;
++   bool read;
++};
++
++static bool
++ir3_scan_slice_visit(struct ir3_scan_slice *set, nir_block *head, nir_def *v)
++{
++   if (nir_def_block(v) != head)
++      return true;
++   nir_instr *i = nir_def_instr(v);
++   if (i->type == nir_instr_type_load_const || i->type == nir_instr_type_phi)
++      return true;
++   if (i->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *l = nir_instr_as_intrinsic(i);
++      if (l->intrinsic != nir_intrinsic_load_global_offset ||
++          (nir_intrinsic_access(l) & (ACCESS_ATOMIC | ACCESS_NON_READABLE)))
++         return false;
++      set->read = true;
++      return true;
++   }
++   if (i->type != nir_instr_type_alu)
++      return false;
++   for (unsigned j = 0; j < set->count; j++)
++      if (set->alu[j] == v)
++         return true;
++   if (set->count == ARRAY_SIZE(set->alu))
++      return false;
++   set->alu[set->count++] = v;
++   nir_alu_instr *alu = nir_instr_as_alu(i);
++   for (unsigned j = 0; j < nir_op_infos[alu->op].num_inputs; j++)
++      if (!ir3_scan_slice_visit(set, head, alu->src[j].src.ssa))
++         return false;
++   return true;
++}
++
++static void
++ir3_scan_split(struct ir3_scan *p)
++{
++   nir_alu_instr *gate = nir_def_as_alu_or_null(p->gate->condition.ssa);
++   if (!gate || gate->op != nir_op_iand || gate->def.num_components != 1 ||
++       gate->def.bit_size != 1 || nir_def_block(&gate->def) != p->head)
++      return;
++   struct ir3_scan_slice side[2] = {0}, all = {0};
++   for (unsigned j = 0; j < 2; j++) {
++      nir_def *value = gate->src[j].src.ssa;
++      nir_alu_instr *cmp = nir_def_as_alu_or_null(value);
++      if (gate->src[j].swizzle[0] != 0 || value->bit_size != 1 ||
++          value->num_components != 1 || nir_def_block(value) != p->head ||
++          !cmp || (cmp->op != nir_op_flt && cmp->op != nir_op_fge) ||
++          !ir3_scan_slice_visit(&side[j], p->head, value) || !side[j].read ||
++          !ir3_scan_slice_visit(&all, p->head, value))
++         return;
++   }
++   unsigned small = side[0].count <= side[1].count ? 0 : 1;
++   unsigned cost = side[small].count;
++   if (cost * 2 > all.count || all.count - cost < 8 ||
++       side[1 - small].count <= cost)
++      return;
++   p->necessary = gate->src[small].src.ssa;
++   p->remaining = gate->src[1 - small].src.ssa;
++}
++
+ static nir_def *
+ ir3_scan_lookup(struct hash_table *map, nir_def *v)
+ {
+@@ -241,6 +311,8 @@
+ {
+    struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+    nir_def *hit = ir3_scan_test(b, p, map, nir_iadd_imm(b, idx, (int)k));
++   if (p->necessary)
++      hit = ir3_scan_lookup(map, p->necessary);
+    _mesa_hash_table_destroy(map, NULL);
+    return nir_bcsel(b, hit, nir_imm_int(b, 1 << k), nir_imm_int(b, 0));
+ }
+@@ -280,6 +352,9 @@
+    nir_def *which = nir_iadd(b, base, nir_find_lsb(b, set));
+    struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+    ir3_scan_test(b, p, map, which);
++   nir_if *hit = NULL;
++   if (p->remaining)
++      hit = nir_push_if(b, ir3_scan_lookup(map, p->remaining));
+    ir3_scan_clone(b, map, &p->gate->then_list);
+    for (unsigned j = 0; j < p->count; j++) {
+       nir_alu_instr *a = nir_alu_instr_clone(b->shader, p->output[j].combine);
+@@ -289,6 +364,8 @@
+       nir_builder_instr_insert(b, &a->instr);
+       nir_store_reg(b, &a->def, out[j]);
+    }
++   if (hit)
++      nir_pop_if(b, hit);
+    _mesa_hash_table_destroy(map, NULL);
+    nir_def *rest = nir_iand(b, set, nir_iadd_imm(b, set, -1));
+    nir_store_reg(b, rest, bits);
+@@ -323,6 +400,8 @@
+             struct ir3_scan p = {0};
+             if (loop && ir3_scan_plan(&p, loop)) {
+                nir_builder b = nir_builder_create(impl);
++               if (width >= 4 && width <= 8)
++                  ir3_scan_split(&p);
+                ir3_scan_emit(&b, &p, width);
+                more = changed = true;
+                break;

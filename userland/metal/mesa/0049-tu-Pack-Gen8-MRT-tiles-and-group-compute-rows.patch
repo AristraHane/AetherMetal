@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] tu: Fit more pixels in Gen8 MRT tiles and group compute rows
+
+Use a validated depth cache partition on Darwin. Compute whole-block
+offsets for single-sample color targets only when every allocation
+fits. For compute loops with low residency, issue adjacent rows
+together without changing the dimensions of any threadgroup.
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10540,7 +10540,14 @@
+        num_groups[2] == 1 && local_size[1] >= 2 && local_size[2] == 1 &&
+        z_column_order && v->bindless_tex && v->bindless_samp && !v->has_barrier &&
+        !v->cs.round_robin_mode && !v->cs.force_linear_dispatch && !v->cs.writes_3d_image) {
+-      tile_height = 16;
++      /* Keep more adjacent rows in flight for loops with texture operations
++       * at half occupancy or less. Order of group issue only. Neither
++       * workgroup dimensions nor thread or memory semantics change.
++       */
++      const bool tall = num_groups[1] >= 32 && v->info.loops &&
++                        v->info.instrs_per_cat[5] &&
++                        v->info.max_waves > 0 && v->info.max_waves <= 16;
++      tile_height = tall ? 32 : 16;
+    }
+    return SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0), .threadsize = thrsz_cs,
+                          .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = 4, .wgtileheight = tile_height);
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1775,6 +1775,36 @@
+          fd6_calc_gmem_cache_offsets(&info, device->gmem_size,
+                                      &device->config_gmem,
+                                      &device->config_sysmem);
++#ifdef TU_HAS_DARWIN
++
++      /* Keep the original public tile budget. A simple MRT pass can use
++       * extra space below the new depth base after proving its layout fits.
++       * Both CCU configurations keep a real, disjoint depth cache. */
++      if (info.chip == A8XX) {
++         const auto &sys = device->config_sysmem;
++         auto &g = device->config_gmem;
++         if (sys.depth_cache_size == 192u * 1024u &&
++             sys.depth_cache_fraction == CCU_CACHE_SIZE_THREE_QUARTER &&
++             g.depth_cache_size == 256u * 1024u &&
++             g.depth_cache_fraction == CCU_CACHE_SIZE_FULL &&
++             g.depth_ccu_offset == device->usable_gmem_size_gmem) {
++            auto next = g;
++            next.depth_cache_size = sys.depth_cache_size;
++            next.depth_cache_fraction = sys.depth_cache_fraction;
++            const uint32_t usable = __calc_gmem_cache_offsets(&info, device->gmem_size, &next);
++            if (usable > device->usable_gmem_size_gmem &&
++                usable == next.depth_ccu_offset &&
++                !(usable & 4095u) &&
++                next.color_ccu_offset == g.color_ccu_offset &&
++                uint64_t(usable) + uint64_t(info.num_ccu) * next.depth_cache_size ==
++                   g.color_ccu_offset) {
++               g = next;
++               device->dev_info.props.gmem_per_ccu_depth_cache_size = g.depth_cache_size;
++               device->dev_info.props.gmem_ccu_depth_cache_fraction = g.depth_cache_fraction;
++            }
++         }
++      }
++#endif
+ 
+       if (!instance->drirc.misc.dont_reserve_descriptor_set) {
+          device->usable_sets = device->reserved_set_idx = device->info->props.max_sets - 1;
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -802,6 +802,73 @@
+    return alloc;
+ }
+ 
++/* Allocate whole, equally sized pixel rectangles in the already computed
++ * attachment order. Scope this to simple single-pass targets. No changes
++ * to aliases, LRZ, resolve rules, layers, render mode, barriers or binning.
++ * Leave the original offsets intact unless all rounded allocations fit. */
++static uint32_t
++tu8_mrt_capacity(const struct tu_render_pass *pass,
++                 const struct tu_physical_device *phys,
++                 enum tu_gmem_layout layout,
++                 struct tu_gmem_alloc *allocs, unsigned count,
++                 uint32_t block_bytes, uint32_t shift, uint32_t old_pixels)
++{
++   if (phys->info->chip != A8XX || pass->subpass_count != 1 ||
++       pass->num_views > 1 || pass->has_msrtss || pass->has_fdm ||
++       count < 2 || shift != 3 || !block_bytes)
++      return old_pixels;
++
++   const auto &sub = pass->subpasses[0];
++   if (sub.color_count < 2 || sub.custom_resolve || sub.unresolve_count ||
++       sub.feedback_loop_color || sub.feedback_loop_ds)
++      return old_pixels;
++   for (unsigned i = 0; i < pass->attachment_count; ++i) {
++      const auto &a = pass->attachments[i];
++      if (a.will_be_resolved || a.samples != VK_SAMPLE_COUNT_1_BIT)
++         return old_pixels;
++   }
++
++   const auto &config = phys->config_gmem;
++   if (config.depth_cache_size != 192u * 1024u ||
++       config.depth_cache_fraction != CCU_CACHE_SIZE_THREE_QUARTER ||
++       config.depth_ccu_offset <= phys->usable_gmem_size_gmem ||
++       config.depth_ccu_offset > config.color_ccu_offset)
++      return old_pixels;
++   uint32_t bytes = config.depth_ccu_offset;
++   if (layout == TU_GMEM_LAYOUT_AVOID_CCU)
++      bytes = MIN2(bytes, config.color_ccu_offset);
++
++   const uint32_t granule = 1u << shift;
++   uint32_t total = 0;
++   for (unsigned i = 0; i < count; ++i) {
++      const uint32_t cpp = allocs[i].cpp;
++      /* This guarantees the existing allocation alignment is one block. */
++      if (!cpp || cpp > granule || (cpp & (cpp - 1)))
++         return old_pixels;
++      total += cpp;
++   }
++   const uint32_t blocks = bytes / block_bytes;
++   /* Given whole-pixel granularity, try only the theoretical maximum.
++    * Fall back if any rounding loss makes this impossible. */
++   const uint32_t cells = (uint64_t(blocks) * granule) / total;
++   const uint32_t pixels = cells * (block_bytes >> shift);
++   if (pixels <= old_pixels)
++      return old_pixels;
++   uint32_t needed = 0;
++   for (unsigned i = 0; i < count; ++i)
++      needed += DIV_ROUND_UP(cells * allocs[i].cpp, granule);
++   if (needed > blocks)
++      return old_pixels;
++
++   uint32_t offset = 0;
++   for (unsigned i = 0; i < count; ++i) {
++      allocs[i].gmem_offset = offset;
++      offset += DIV_ROUND_UP(cells * allocs[i].cpp, granule) * block_bytes;
++   }
++   assert(offset <= bytes);
++   return pixels;
++}
++
+ static void
+ tu_render_pass_gmem_config(struct tu_render_pass *pass,
+                            const struct tu_physical_device *phys_dev)
+@@ -921,6 +988,9 @@
+          continue;
+       }
+ 
++      if (phys_dev->info->chip == A8XX)
++         pixels = tu8_mrt_capacity(pass, phys_dev, layout, gmem_alloc, num_gmem_alloc,
++                                   gmem_align, block_align_shift, pixels);
+       pass->gmem_pixels[layout] = pixels;
+ 
+       for (i = 0; i < pass->attachment_count; i++) {

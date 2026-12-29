@@ -75,7 +75,7 @@ game frame rates or compute benchmark scores.
 ### Gen8 driver validation
 
 The 29 December 2026 run on Adreno 840 used the arm64e driver and compiler built from this repository
-through Mesa patch 0048. The system loaded both binaries without profiling. A separate test app used the
+through Mesa patch 0050. The system loaded both binaries without profiling. A separate test app used the
 system Metal device and enabled the optional family and archive probes. Its log contained **173 distinct
 passing cases**, zero failures and zero unsupported cases. Matching names against `tests/app` gives all
 135 graphics cases, including the 26 Metal 4 cases. The remaining 38 checks belong to the external
@@ -117,15 +117,41 @@ UndefinedBehaviorSanitizer for 560 offset cases and additional record boundary t
 
 For sparse reductions over immutable data, the compiler can test a group of entries
 together. It visits the matches in their original order, with a scalar loop for the
-tail. A host interpreter compared the original and transformed NIR. The test exercised
-132 eligible loops and 48 cases where the transformation must decline. All 5,016
-bitwise comparisons passed and all 184,290 checked reads stayed in bounds. These checks
-cover the synthetic inputs in the test. They do not measure GPU timing.
+tail. For some conjunctions of two floating-point comparisons, it first evaluates
+the cheaper comparison. Only candidates need the second one. The host interpreter
+checks both orders of the two comparisons as well as predicates that must stay
+together. Across 651 positive runs and 48 rejected cases, all 37,758 bitwise
+comparisons passed and 2,585,242 checked reads stayed in bounds. These synthetic
+tests check correctness. They do not measure GPU timing.
 
 The loop exit test builds NIR with signed and unsigned limits, swapped operands,
 different back edges, and Boolean trees with zero, one or two fetches. It checks
 30 accepted rewrites and 96 rejected candidates. The 200 value checks include
 limits at both integer maxima and truth tables for the regrouped branches.
+
+### Compute grid positions
+
+An ordinary Metal compute dispatch starts at group zero. A kernel that only asks
+for its global position still needs the threadgroup dimensions. For whole groups,
+the compiler can prepare a version with those dimensions fixed. The driver keeps
+the dynamic version for dispatches that do not meet the specialization criteria.
+
+Run the standalone check on a Mac with Xcode and a Metal device.
+
+```bash
+out=$(mktemp -d)
+xcrun -sdk macosx metal -std=metal3.1 -c tests/metal/grid_positions.metal -o "$out/grid.air"
+xcrun -sdk macosx metallib "$out/grid.air" -o "$out/grid.metallib"
+xcrun clang++ -std=c++20 -fobjc-arc -O2 tests/metal/grid_positions.mm \
+    -framework Foundation -framework Metal -o "$out/check"
+"$out/check" "$out/grid.metallib"
+```
+
+All eight dynamic and four fixed-size checks passed on the Mac. The same cases
+also passed in an instrumented device build. Each test checks the group and local
+coordinates at every grid position and a guard region after the output. They include
+direct dispatch, indirect dispatch and grids ending in partial groups. These twelve
+checks are separate from the graphics suite.
 
 ### Texture transfers
 

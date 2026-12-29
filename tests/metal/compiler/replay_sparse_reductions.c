@@ -12,6 +12,11 @@
 enum mode {
     OK,
     NESTED,
+    SPLIT,
+    SPLIT_REVERSED,
+    EITHER,
+    IDENTICAL,
+    ONE_READ,
     VOLATILE,
     MUTABLE,
     ORDERED,
@@ -35,12 +40,26 @@ static unsigned passed, declined, loads, comparisons;
 
 // Model a read-only sequence with per-element visibility and two independent outputs.
 static uint32_t read_word(unsigned j, unsigned seed) {
+    static const uint32_t special[] = {
+        0, 0x80000000u, 1, 0x80000001u, 0x7fc00000u, 0xffc0a5a5u,
+        0x7f800000u, 0xff800000u, 0x7f7fffffu, 0xff7fffffu, 0x40000000u, 0xbf800000u
+    };
+    if (seed == 2)
+        return special[j % ARRAY_SIZE(special)];
     if (!seed)
         return 0;
     if (seed == 1)
         return 0xffffffffu;
     uint32_t mix = (j * 1103515245u + seed * 22009u + 1u);
-    return (mix ^ (mix >> 12)) & ((seed & 1) ? 1023u : 31u);
+    if (seed < 19)
+        return (mix ^ (mix >> 12)) & ((seed & 1) ? 1023u : 31u);
+    if (seed == 19)
+        return 0x3f800000u;
+    if (seed == 20)
+        return 0x3f000000u;
+    if (seed & 1)
+        return mix ^ (mix >> 12);
+    return ((mix >> 20) & 1u) ? 0x3f000000u + (mix & 0xffffffu) : 0x3f000000u;
 }
 
 static nir_shader *make(enum mode mode, unsigned count) {
@@ -78,6 +97,23 @@ static nir_shader *make(enum mode mode, unsigned count) {
     nir_def *q = nir_iand_imm(&b, nir_ixor(&b, v, nir_imul_imm(&b, i, 59)), 63);
     nir_def *r = nir_ior(&b, nir_ult_imm(&b, q, 3), nir_ieq_imm(&b, v, -1));
     nir_def *pred = nir_iand(&b, r, nir_ine_imm(&b, v, 0));
+    if (mode >= SPLIT && mode <= ONE_READ) {
+        nir_def *cheap = nir_flt(&b, nir_imm_float(&b, 0.25f), nir_fmul(&b, v, v));
+        nir_def *y = nir_fabs(&b, v);
+        for (unsigned j = 0; j < 6; j++)
+            y = nir_fadd_imm(&b, nir_fmul_imm(&b, y, 0.875), 0.0625);
+        nir_def *other = nir_fge(&b, nir_imm_float(&b, 0.79f), y);
+        if (mode == SPLIT_REVERSED)
+            pred = nir_iand(&b, other, cheap);
+        else if (mode == EITHER)
+            pred = nir_ior(&b, cheap, other);
+        else if (mode == IDENTICAL)
+            pred = nir_iand(&b, other, other);
+        else if (mode == ONE_READ)
+            pred = nir_iand(&b, other, nir_flt(&b, nir_u2f32(&b, i), nir_imm_float(&b, 8)));
+        else
+            pred = nir_iand(&b, cheap, other);
+    }
     if (mode == CARRY)
         pred = nir_iand(&b, pred, nir_feq(&b, a, zero));
     nir_if *hit = nir_push_if(&b, pred);
@@ -197,14 +233,30 @@ static void interpret(nir_shader *s, unsigned count, unsigned seed, uint32_t out
     free(value);
 }
 
+static bool can_split(nir_shader *s) {
+    nir_function_impl *fn = nir_shader_get_entrypoint(s);
+    nir_metadata_require(fn, nir_metadata_block_index | nir_metadata_dominance | nir_metadata_divergence);
+    nir_foreach_block(bb, fn) {
+        nir_loop *loop = nir_block_get_following_loop(bb);
+        struct ir3_scan plan = {0};
+        if (!loop || !ir3_scan_plan(&plan, loop))
+            continue;
+        ir3_scan_split(&plan);
+        assert(!!plan.necessary == !!plan.remaining);
+        return plan.necessary != NULL;
+    }
+    return false;
+}
+
 int main(void) {
     for (unsigned f = 2; f <= 8; f *= 2) {
         for (enum mode mode = OK; mode < COUNT; mode++) {
             nir_shader *s = make(mode, 11);
+            assert(can_split(s) == (mode == SPLIT || mode == SPLIT_REVERSED));
             bool yes = ir3_opt_scan(s, f);
-            if (yes != (mode <= NESTED))
-                fprintf(stderr, "case %d expected %d got %d\n", mode, mode <= NESTED, yes);
-            assert(yes == (mode <= NESTED));
+            if (yes != (mode <= ONE_READ))
+                fprintf(stderr, "case %d expected %d got %d\n", mode, mode <= ONE_READ, yes);
+            assert(yes == (mode <= ONE_READ));
             nir_validate_shader(s, "result");
             nir_validate_ssa_dominance(s, "result");
             assert(!ir3_opt_scan(s, f));
@@ -212,12 +264,13 @@ int main(void) {
                 declined++;
             ralloc_free(s);
         }
-        unsigned counts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 15, 16, 17, 24, 25, 31, 32, 33, 63, 79, 127, 255};
+        unsigned counts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 15, 16, 17, 24, 25, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 127, 128, 129, 255, 256, 257};
         for (unsigned i = 0; i < ARRAY_SIZE(counts); i++) {
             unsigned n = counts[i];
-            for (enum mode mode = OK; mode <= NESTED; mode++) {
+            for (enum mode mode = OK; mode <= ONE_READ; mode++) {
                 nir_shader *base = make(mode, n);
                 nir_shader *s = nir_shader_clone(NULL, base);
+                assert(can_split(s) == (mode == SPLIT || mode == SPLIT_REVERSED));
                 assert(ir3_opt_scan(s, f));
                 nir_validate_shader(s, "grouped");
                 nir_validate_ssa_dominance(s, "grouped");
@@ -225,7 +278,7 @@ int main(void) {
                 nir_opt_cse(s);
                 nir_validate_shader(s, "cleaned");
                 nir_validate_ssa_dominance(s, "cleaned");
-                for (unsigned seed = 0; seed < 19; seed++) {
+                for (unsigned seed = 0; seed < 29; seed++) {
                     uint32_t a[2], b[2];
                     interpret(base, n, seed, a);
                     interpret(s, n, seed, b);

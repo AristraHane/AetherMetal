@@ -555,6 +555,24 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
         if (which == MESA_SHADER_COMPUTE) orderThreads(s);
         NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, nullptr);
         tu_preprocess_nir(&compiler, s, &k);
+        // Metal dispatch, including patched indirect commands, always has
+        // a zero base workgroup. Lower the grid IDs before the Vulkan
+        // compiler adds support for vkCmdDispatchBase.
+        if (which == MESA_SHADER_COMPUTE && key.stage == shader::Stage::Compute &&
+            !key.tile && !key.meshed && !s->options->has_cs_global_id) {
+            const nir_lower_compute_system_values_options zeroBase{};
+            NIR_PASS(_, s, nir_lower_compute_system_values, &zeroBase);
+            // A grid position also uses the threadgroup size implicitly.
+            // Reuse the asynchronous specialization and existing dispatch guards.
+            if (s->info.workgroup_size_variable && !stage.asksSize) {
+                nir_foreach_function_impl(impl, s)
+                    nir_foreach_block(block, impl)
+                        nir_foreach_instr(i, block)
+                            if (i->type == nir_instr_type_intrinsic &&
+                                nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_load_workgroup_size)
+                                stage.asksSize = true;
+            }
+        }
         if (which == MESA_SHADER_FRAGMENT && state->compiler.ir3->gen == 8 &&
             key.stage == shader::Stage::Fragment && !key.tile && !key.meshed &&
             !stage.arguments.imageblock && !stage.arguments.codedTextures && shaders.size() == 1)
