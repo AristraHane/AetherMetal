@@ -37,6 +37,31 @@ struct Tessellation {
 // the function reads the attachment. The hardware blends the codes, so blending decides what becomes of the added constant.
 enum class ColorCode : uint8_t { Plain, Coded, CodedTimesAlpha, CodedWithoutConstant };
 
+// The bytes of threadgroup memory that the ALU can read without a load, see ir3_local.c.
+constexpr uint32_t lowThreadgroupMemory = 16 << 10;
+
+// What the compiler takes for granted of a compute function's dispatches, for the code is much better then. The driver looks at each dispatch
+// and has the function compiled again, without what does not hold.
+enum Assumption : uint8_t {
+    LowMemoryOnly = 1,             // there is no more threadgroup memory than lowThreadgroupMemory
+    WideRows = 2,                  // the width of a threadgroup is a multiple of a simdgroup, also of those at the grid's edge
+    BuffersApart = 4,              // no buffer of CompiledStage::readsApart shares a byte with one of writesApart
+    TallColumns = 8,               // where rows are not wide: a threadgroup is one thread wide and its height, also at the grid's edge, such a multiple
+    LongParameters = 16,           // from the address of each buffer of CompiledStage::readsAhead on, aheadBytes are mapped
+    WholeGroups = 32,              // where the size of a threadgroup is known: none at the edge of a grid is smaller
+    EveryAssumption = 63,
+};
+
+// A wave belongs to one threadgroup, so one of 32 threads leaves half of the wave idle. Code for this many small ones, neighbours along an
+// axis, runs as a single threadgroup that is so many times as deep. The bytes of threadgroup memory of each follow the record's address.
+struct Packed {
+    unsigned shift, axis;          // 1 << shift threadgroups
+    constexpr uint8_t code() const { return uint8_t(shift | axis << 4); }
+    static constexpr Packed of(uint8_t code) { return {code & 15u, unsigned(code >> 4)}; }
+};
+constexpr int64_t mostAhead = 1024;                       // bytes of a parameter that a shader may read without coming to where it does: that much is mapped
+constexpr uint32_t packedStrideOffset = 8;             // of the push constants
+
 // Everything outside the function itself that its machine code depends on.
 struct CompileKey {
     Stage stage;
@@ -52,7 +77,9 @@ struct CompileKey {
     uint8_t srgbColors;            // tile: the colour attachments whose descriptors leave sRGB's curve to the function
     uint8_t turns;                 // fragment: a pass may store its rows from the last to the first, see Imageblock::turnedRows
     uint8_t signedColors;          // tile: AIR erases signedness from integer imageblock operations
-    uint8_t unused[3];
+    uint8_t refuted;               // compute: Assumptions that do not hold
+    uint8_t packed;                // compute: threadgroups of THREADS that share a wave, see Packed
+    uint8_t unused;
     uint32_t varyings[32];         // vertex, mesh: CompiledStage::varyings of the fragment function
 
     constexpr ColorCode colorCode(unsigned attachment) const { return ColorCode(colorCodes >> 2 * attachment & 3); }
@@ -263,6 +290,13 @@ constexpr uint32_t samplerSlotMask = (1u << 28) - 1;
 constexpr uint32_t samplerEdge(unsigned axis) { return 1u << (28 + axis); }
 constexpr uint32_t writableSlot(uint32_t texture, uint32_t level = 0) { return texture + 1 + level; }
 
+// Ahead of them, all addresses as buffers of texels, which a shader reads several times as fast as by address. The windows begin
+// 1 << windowShift apart and overlap, so that whatever lies around an address is in the same one. A window has two slots: Turnip has texels of a byte in the second.
+constexpr uint32_t windowShift = 30, windows = 15, firstWindow = 16;
+constexpr uint64_t windowBytes = (uint64_t(4) << windowShift) - 64;
+constexpr uint32_t windowSlot(uint32_t window) { return firstWindow + 2 * window; }
+constexpr uint64_t windowStart(uint32_t window) { return (uint64_t(window) << windowShift) + 64; }
+
 constexpr uint8_t filterCubic = 2;                     // VK_FILTER_CUBIC_EXT does not fit
 
 // A sampler from either source, MTLSamplerDescriptor or a constexpr in the shader.
@@ -302,6 +336,10 @@ struct CompiledStage {
     MeshShape mesh;                                    // object, mesh
     uint32_t encodedDraws;                             // draw variants it encodes into indirect command buffers
     uint32_t tableFunctions[32];                       // handles of the first functions linked in for tables, then zeros
+    uint32_t assumes;                                  // compute: the code is only good for dispatches where these Assumptions hold
+    uint32_t readsApart, writesApart;                  // compute: buffers by index, see BuffersApart
+    uint32_t readsAhead, aheadBytes;                   // the same, see LongParameters
+    uint32_t asksSize;                                 // compute: it asks for the size of a threadgroup, which nothing here fixes
     uint32_t codeBytes[3];                             // vertex, then tessellation control and evaluation; mesh, then the generated vertex; or the one stage
 };
 

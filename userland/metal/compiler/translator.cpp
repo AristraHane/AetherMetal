@@ -325,7 +325,7 @@ Value Translator::callLinked(const llvm::CallInst &c) {
 Value Translator::invoke(const llvm::CallInst &c) {
     const auto *f = dyn_cast<llvm::Function>(c.getCalledOperand()->stripPointerCasts());
     if (!f) return callLinked(c);
-    if (tensorSizeFunction(*f)) return {nir_imm_int64(&b, inlineTensorWords * sizeof(uint64_t))};
+    if (tensorSizeFunction(*f)) return {nir_imm_int64(&b, tensorWords() * sizeof(uint64_t))};
     if (f->isDeclaration())
         if (auto import = entry.imports.find(f->getName()); import != entry.imports.end()) f = import->second;
     if (f->isDeclaration()) return emitBuiltin(*this, c, f->getName());
@@ -476,7 +476,7 @@ Value Translator::instruction(const llvm::Instruction &i) {
         auto &a = cast<llvm::AllocaInst>(i);
         if (auto *size = dyn_cast<llvm::CallInst>(a.getArraySize()); size && size->getCalledFunction() &&
             a.getAllocatedType()->isIntegerTy(8) && tensorSizeFunction(*size->getCalledFunction())) {
-            auto *type = glsl_array_type(glsl_uint64_t_type(), inlineTensorWords, sizeof(uint64_t));
+            auto *type = glsl_array_type(glsl_uint64_t_type(), tensorWords(), sizeof(uint64_t));
             return {&nir_build_deref_var(&b, nir_local_variable_create(impl, type, "tensor"))->def};
         }
         if (!isa<llvm::ConstantInt>(a.getArraySize())) throw Refusal("Private arrays of a variable size are not supported");

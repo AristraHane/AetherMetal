@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ir3: Keep conditional constant uploads with their address
+
+A rematerialized address can live inside preamble control flow.
+Emit the upload where that address is available. Appending it to the
+function can place the use outside the block dominated by the address.
+---
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -478,7 +478,11 @@
+       nir_def *base =
+          ir3_rematerialize_def_for_preamble(b, range->ubo.global_base, NULL,
+                                             preamble_defs);
+-      b->cursor = nir_after_impl(preamble);
++      /* The address can be available only within reconstructed control
++       * flow. Keep its upload in the block that provides the address.
++       * Appending to the function would use a non-dominating SSA value.
++       */
++      b->cursor = nir_after_block_before_jump(nir_def_block(base));
+       unsigned size = range->end - range->start;
+       if (needs_ordinary_copy(nir, range)) {
+          assert(size % 16 == 0);

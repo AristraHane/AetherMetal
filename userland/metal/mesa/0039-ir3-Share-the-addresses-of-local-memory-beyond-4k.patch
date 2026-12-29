@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Mon, 28 Dec 2026 23:00:00 -0500
+Subject: [PATCH] ir3: Share the addresses of local memory beyond 4k
+
+An stl/ldl adds up to 4095 to its address. Each access that needs more had an
+address of its own: a matrix product that reads 9 KB at constant places held
+more than 60 of them, which made its registers spill.
+---
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -302,7 +302,56 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void
+       NIR_PASS(this_progress, nir, pass, ##__VA_ARGS__);                       \
+       this_progress;                                                           \
+    })
++
++/* What nir_opt_offsets leaves of a constant is too large for an stl/ldl. Many of
++ * them at the same place would each keep an address of their own in a register,
++ * so add up all but what the instruction can: the accesses within 4k share one.
++ */
++static bool
++split_shared_offset(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   unsigned idx;
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_shared:
++   case nir_intrinsic_load_shared_ir3:
++      idx = 0;
++      break;
++   case nir_intrinsic_store_shared:
++   case nir_intrinsic_store_shared_ir3:
++      idx = 1;
++      break;
++   default:
++      return false;
++   }
+ 
++   nir_scalar sum = nir_scalar_chase_movs(nir_get_scalar(intr->src[idx].ssa, 0));
++   if (!nir_scalar_is_alu(sum) || nir_scalar_alu_op(sum) != nir_op_iadd)
++      return false;
++
++   nir_scalar addr = nir_scalar_chase_alu_src(sum, 0);
++   nir_scalar imm = nir_scalar_chase_alu_src(sum, 1);
++   if (nir_scalar_is_const(addr)) {
++      nir_scalar tmp = addr;
++      addr = imm;
++      imm = tmp;
++   }
++   if (!nir_scalar_is_const(imm) || nir_scalar_is_const(addr))
++      return false;
++
++   const uint32_t max = (1 << 12) - 1;
++   uint32_t added = nir_scalar_as_uint(imm);
++   uint32_t offset = nir_intrinsic_base(intr) + added;
++   if (added > INT16_MAX || offset > INT16_MAX || added == (offset & ~max))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *base = nir_iadd_imm(b, nir_mov_scalar(b, addr), offset & ~max);
++   nir_src_rewrite(&intr->src[idx], base);
++   nir_intrinsic_set_base(intr, offset & max);
++   return true;
++}
++
+ bool
+ ir3_optimize_loop(struct ir3_compiler *compiler,
+                   struct ir3_optimize_options *options, nir_shader *s)
+@@ -414,6 +463,14 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+       did_progress |= progress;
+    } while (progress);
+ 
++   if (OPT(s, nir_shader_intrinsics_pass, split_shared_offset,
++           nir_metadata_control_flow, NULL)) {
++      OPT(s, nir_opt_copy_prop);
++      OPT(s, nir_opt_cse);
++      OPT(s, nir_opt_dce);
++      did_progress = true;
++   }
++
+    OPT(s, nir_lower_var_copies);
+    return did_progress;
+ }

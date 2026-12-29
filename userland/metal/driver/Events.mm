@@ -28,7 +28,8 @@ struct NotificationKernel {
         for (const auto &one : wanted) points.push_back({one.event->_event, one.value});
         return adreno::waitAny(gpu, points);
     }
-    void start(std::function<void()> run) const { startThread("Metal shared events", std::move(run)); }
+    void discard(Alarm alarm) const { adreno::freeEvent(gpu, alarm); }
+    bool start(std::function<void()> run) const { return startThread("Metal shared events", std::move(run)); }
 };
 
 // The process's, as the device is.
@@ -74,7 +75,7 @@ Notifications<NotificationKernel> &notifications(adreno::Device *gpu) {
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
     dispatch_queue_t queue = listener.dispatchQueue;
     if (!notifications(_device->_gpu).add(self, value, [=] { dispatch_async(queue, ^{ block(self, self.signaledValue); }); }))
-        logRefusal(@"a notification of a shared event: out of memory");
+        logRefusal(@"a notification of a shared event: no alarm or worker");
 }
 
 - (mach_port_t)eventPort {

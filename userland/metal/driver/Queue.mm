@@ -65,10 +65,16 @@ using QueueRetirement = Retirement<QueueTimeline, Submitted>;
     const QueueTimeline timeline = {device->_gpu, _queue};
     _retirement = std::make_shared<QueueRetirement>(timeline);
     // Handlers run on this thread, or on one that waits for a command buffer.
-    startThread("Metal completion", [retirement = _retirement, timeline] {
-        retirement->run();
+    if (!startThread("Metal completion", [retirement = _retirement, timeline] {
+            retirement->run();
+            adreno::freeQueue(timeline.gpu, timeline.queue);
+        })) {
+        // No worker owns the queue and no client has seen it.
+        _retirement.reset();
         adreno::freeQueue(timeline.gpu, timeline.queue);
-    });
+        _queue = nullptr;
+        return nil;
+    }
     [device add:self];
     return self;
 }

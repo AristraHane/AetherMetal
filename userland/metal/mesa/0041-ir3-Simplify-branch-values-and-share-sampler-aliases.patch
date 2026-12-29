@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ir3: Fold redundant branch selects and reuse sampler aliases
+
+At a merge, use the known value of the original condition on each
+incoming edge. Keep shared uses intact. Reuse compatible immutable
+descriptor aliases and discard temporary use sets before returning.
+---
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -63,6 +63,49 @@
+           is_same_type_mov(def_instr, false);
+ }
+ 
++/* A scalar SAML level has no offset or clamp components here. Keep a
++ * frequently reused literal zero in its original SSA register instead of
++ * reintroducing an alias.tex for it at every texture operation. The op,
++ * precision, derivatives and descriptors do not change.
++ */
++static bool
++ir3_reused_lod_candidate(struct ir3_instruction *use, unsigned n)
++{
++   if (n != 2 || use->opc != OPC_SAML ||
++       !(use->flags & IR3_INSTR_S2EN) || !(use->flags & IR3_INSTR_B) ||
++       (use->flags & (IR3_INSTR_O | IR3_INSTR_CLP | IR3_INSTR_A1EN)) ||
++       use->srcs_count != 3)
++      return false;
++   struct ir3_register *reg = use->srcs[n];
++   if (!(reg->flags & IR3_REG_SSA) || !reg->def || reg->wrmask != 1 ||
++       (reg->flags & (IR3_REG_HALF | IR3_REG_SHARED | IR3_REG_RELATIV)))
++      return false;
++   struct ir3_instruction *mov = reg->def->instr;
++   return mov->opc == OPC_MOV && mov->srcs_count == 1 &&
++          is_same_type_mov(mov, false) &&
++          (mov->srcs[0]->flags & IR3_REG_IMMED) && mov->srcs[0]->uim_val == 0;
++}
++
++/* A repeated descriptor can stay in the same two consecutive GPRs.
++ * Only drop aliasing for an SSA collect already available at this use.
++ * This never changes the operation, sampling precision, or control flow.
++ */
++static bool
++ir3_shared_tex_arg(struct ir3_instruction *use, unsigned n)
++{
++   if (n == 2)
++      return ir3_reused_lod_candidate(use, n);
++   if (n != 0 || !use->srcs_count || !(use->flags & IR3_INSTR_S2EN) ||
++       !(use->flags & IR3_INSTR_B) ||
++       (use->flags & (IR3_INSTR_A1EN | IR3_INSTR_NONUNIF)) ||
++       (use->opc != OPC_SAML && use->opc != OPC_SAM && use->opc != OPC_ISAM))
++      return false;
++   struct ir3_register *src = use->srcs[0];
++   return src->flags == IR3_REG_SSA && src->wrmask == 3 && src->def &&
++          src->def->instr->opc == OPC_META_COLLECT &&
++          src->def->instr->srcs_count == 2;
++}
++
+ static bool
+ alias_srcs(struct ir3_instruction *instr, const struct ir3_compiler *compiler)
+ {
+@@ -72,6 +115,16 @@
+     * collects. So allocate a new srcs array to hold all the collect'ed sources
+     * as well.
+     */
++   const bool keep_pair = compiler->gen == 8 &&
++      instr->block->shader->type == MESA_SHADER_FRAGMENT &&
++      ir3_shared_tex_arg(instr, 0) &&
++      instr->srcs[0]->def->instr->uses &&
++      instr->srcs[0]->def->instr->uses->entries >= 3;
++   const bool keep_lod = compiler->gen == 8 &&
++      instr->block->shader->type == MESA_SHADER_FRAGMENT &&
++      ir3_reused_lod_candidate(instr, 2) &&
++      instr->srcs[2]->def->instr->uses &&
++      instr->srcs[2]->def->instr->uses->entries >= 4;
+    unsigned new_srcs_count = 0;
+ 
+    foreach_src_n (src, src_n, instr) {
+@@ -96,6 +149,10 @@
+    for (unsigned src_n = 0; src_n < old_srcs_count; src_n++) {
+       struct ir3_register *src = old_srcs[src_n];
+       bool can_alias = can_alias_src(src);
++      if (can_alias && compiler->gen == 8 &&
++          instr->block->shader->type == MESA_SHADER_FRAGMENT &&
++          ((src_n == 0 && keep_pair) || (src_n == 2 && keep_lod)))
++         can_alias = false;
+ 
+       if (!can_alias || !can_alias_srcs_of_def(src)) {
+          if (can_alias && num_aliases + 1 <= MAX_ALIASES) {
+@@ -178,6 +235,11 @@
+       return false;
+ 
+    bool progress = false;
++   void *tex_uses = NULL;
++   if (ir->compiler->gen == 8 && ir->type == MESA_SHADER_FRAGMENT) {
++      tex_uses = ralloc_context(NULL);
++      ir3_find_ssa_uses_for(ir, tex_uses, ir3_shared_tex_arg);
++   }
+    bool block_is_predicated = false;
+ 
+    foreach_block (block, &ir->block_list) {
+@@ -201,6 +263,13 @@
+          (terminator->opc == OPC_PREDT || terminator->opc == OPC_PREDF);
+    }
+ 
++   if (tex_uses) {
++      foreach_block (block, &ir->block_list) {
++         foreach_instr (instr, &block->instr_list)
++            instr->uses = NULL;
++      }
++      ralloc_free(tex_uses);
++   }
+    return progress;
+ }
+ 
+@@ -551,7 +620,10 @@
+    foreach_src (src, instr) {
+       if (can_alias_src(src) && !(src->flags & IR3_REG_ALIAS)) {
+          reg_bitset *alloc_regs = get_alloc_regs(state, src);
+-         BITSET_SET(*alloc_regs, src->num);
++         /* An unaliased S2EN pair occupies two adjacent dwords. */
++         unsigned size = MAX2(1, util_last_bit(src->wrmask));
++         assert(src->num + size <= GPR_REG_SIZE);
++         BITSET_SET_COUNT(*alloc_regs, src->num, size);
+       }
+    }
+ 
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -352,6 +352,82 @@
+    return true;
+ }
+ 
++/* Copyright (c) 2026 @hane.fly
++ * SPDX-License-Identifier: MIT
++ */
++/* A phi after an if has more information than the instructions feeding
++ * it. For example, on the else edge of (!hit || keep_going), the value
++ * of select(hit, position, old_position) must be position. Forward that
++ * edge only. If this was the last use of the old position the next
++ * optimization iteration can remove an entire loop-carried phi.
++ *
++ * Only follow implications that are true for each individual lane. In
++ * particular, true OR and false AND say nothing about either operand.
++ * Restrict the walk to scalar booleans and bound the work per phi edge.
++ */
++static int
++ir3_implied_bool(nir_def *expr, bool value, nir_def *wanted, unsigned depth)
++{
++   if (expr->num_components != 1 || expr->bit_size != 1)
++      return -1;
++   if (expr == wanted)
++      return value;
++
++   nir_alu_instr *op = nir_def_as_alu_or_null(expr);
++   if (!op || !depth)
++      return -1;
++
++   if (op->op == nir_op_inot)
++      return ir3_implied_bool(op->src[0].src.ssa, !value, wanted, depth - 1);
++
++   if ((op->op == nir_op_iand && value) ||
++       (op->op == nir_op_ior && !value)) {
++      int left = ir3_implied_bool(op->src[0].src.ssa, value, wanted, depth - 1);
++      if (left >= 0)
++         return left;
++      return ir3_implied_bool(op->src[1].src.ssa, value, wanted, depth - 1);
++   }
++
++   return -1;
++}
++
++static bool
++ir3_fold_phi_select(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type != nir_instr_type_phi ||
++       nir_cf_node_is_first(&instr->block->cf_node))
++      return false;
++
++   nir_cf_node *prev = nir_cf_node_prev(&instr->block->cf_node);
++   if (prev->type != nir_cf_node_if)
++      return false;
++
++   nir_if *branch = nir_cf_node_as_if(prev);
++   bool progress = false;
++   nir_foreach_phi_src(edge, nir_instr_as_phi(instr)) {
++      nir_alu_instr *select = nir_def_as_alu_or_null(edge->src.ssa);
++      if (!select || select->op != nir_op_bcsel ||
++          select->def.num_components != 1 ||
++          select->src[0].src.ssa->num_components != 1)
++         continue;
++      bool taken = edge->pred == nir_if_last_then_block(branch);
++      if (!taken && edge->pred != nir_if_last_else_block(branch))
++         continue;
++
++      int known = ir3_implied_bool(branch->condition.ssa, taken,
++                                   select->src[0].src.ssa, 5);
++      if (known < 0)
++         continue;
++      nir_def *picked = select->src[known ? 1 : 2].src.ssa;
++      if (picked->num_components != 1)
++         continue;
++
++      nir_src_rewrite(&edge->src, picked);
++      progress = true;
++   }
++   return progress;
++}
++
+ bool
+ ir3_optimize_loop(struct ir3_compiler *compiler,
+                   struct ir3_optimize_options *options, nir_shader *s)
+@@ -456,6 +532,16 @@
+       progress |= OPT(s, nir_opt_if,
+                       nir_opt_if_optimize_phi_true_false |
+                          nir_opt_if_avoid_64bit_phis);
++      if (compiler->gen == 8 &&
++          OPT(s, nir_shader_instructions_pass, ir3_fold_phi_select,
++              nir_metadata_control_flow, NULL)) {
++         /* CSE can now share the remaining expressions across both
++          * arms of the branch and hoist invariant arithmetic.
++          */
++         if (s->info.stage == MESA_SHADER_FRAGMENT)
++            OPT(s, nir_opt_gcm, true);
++         progress = true;
++      }
+       progress |= OPT(s, nir_opt_loop_unroll);
+       progress |= OPT(s, nir_opt_phi_to_bool);
+       progress |= OPT(s, nir_opt_remove_phis);

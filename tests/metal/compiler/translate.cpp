@@ -14,11 +14,17 @@
 #include "util/blob.h"
 
 extern "C" __attribute__((visibility("default"))) bool matches_layout(size_t key, size_t arguments, size_t stage, size_t inputs,
-                                                                     size_t width, size_t varyings, size_t code) {
+                                                                     size_t width, size_t varyings, size_t code, size_t refuted,
+                                                                     size_t packed, size_t assumes, size_t readsApart, size_t writesApart,
+                                                                     size_t readsAhead, size_t aheadBytes, size_t asksSize) {
     using namespace shader;
     return key == sizeof(CompileKey) && arguments == sizeof(Arguments) && stage == sizeof(CompiledStage) &&
            inputs == offsetof(CompileKey, varyings) && width == offsetof(CompiledStage, threadExecutionWidth) &&
-           varyings == offsetof(CompiledStage, varyings) && code == offsetof(CompiledStage, codeBytes);
+           varyings == offsetof(CompiledStage, varyings) && code == offsetof(CompiledStage, codeBytes) &&
+           refuted == offsetof(CompileKey, refuted) && packed == offsetof(CompileKey, packed) &&
+           assumes == offsetof(CompiledStage, assumes) && readsApart == offsetof(CompiledStage, readsApart) &&
+           writesApart == offsetof(CompiledStage, writesApart) && readsAhead == offsetof(CompiledStage, readsAhead) &&
+           aheadBytes == offsetof(CompiledStage, aheadBytes) && asksSize == offsetof(CompiledStage, asksSize);
 }
 
 // Returns the NIR's size, or -1 with a sentence in error.

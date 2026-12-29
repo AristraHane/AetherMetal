@@ -345,9 +345,19 @@ nir_def *up(nir_builder *b, nir_def *x, nir_def *count) { return nir_shuffle_up(
 nir_def *fromQuadThread(nir_builder *b, nir_def *x, nir_def *index) {
     index = nir_u2u32(b, index);
     if (nir_def_is_const(index)) return nir_quad_broadcast(b, x, index);
+    if (mesa_shader_stage_uses_workgroup(b->shader->info.stage)) return nir_shuffle(b, x, nir_ior(b, nir_iand_imm(b, lane(b), ~3u), index));
     nir_def *value = nir_quad_broadcast(b, x, nir_imm_int(b, 3));
     for (int i = 2; i >= 0; --i) value = nir_bcsel(b, nir_ieq_imm(b, index, i), nir_quad_broadcast(b, x, nir_imm_int(b, i)), value);
     return value;
+}
+nir_def *acrossQuad(nir_builder *b, nir_def *x, nir_def *mask) {
+    if (nir_def_is_const(mask)) switch (nir_scalar_as_uint(nir_get_scalar(mask, 0)) & 3) {
+        case 0: return x;
+        case 1: return nir_quad_swap_horizontal(b, x);
+        case 2: return nir_quad_swap_vertical(b, x);
+        case 3: return nir_quad_swap_diagonal(b, x);
+        }
+    return fromQuadThread(b, x, nir_iand_imm(b, nir_ixor(b, lane(b), nir_u2u32(b, mask)), 3));
 }
 nir_def *quadNeighbour(nir_builder *b, nir_def *x, nir_def *count, bool above) {
     nir_def *at = nir_iand_imm(b, lane(b), 3), *n = nir_u2u32(b, count);
@@ -703,7 +713,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"quad_vote_all", A(nir_ieq_imm(b, nir_iand_imm(b, x[0], 15), 15))}, {"quad_vote_any", A(nir_ine_imm(b, x[0], 0))},
         {"quad_broadcast_first", A(fromQuadThread(b, x[0], nir_find_lsb(b, quadBallot(b, nir_imm_true(b)))))},
         {"quad_broadcast", A(fromQuadThread(b, x[0], x[1]))}, {"quad_shuffle", A(fromQuadThread(b, x[0], x[1]))},
-        {"quad_shuffle_xor", A(fromQuadThread(b, x[0], nir_iand_imm(b, nir_ixor(b, lane(b), nir_u2u32(b, x[1])), 3)))},
+        {"quad_shuffle_xor", A(acrossQuad(b, x[0], x[1]))},
         {"quad_shuffle_down", A(quadNeighbour(b, x[0], x[1], true))}, {"quad_shuffle_up", A(quadNeighbour(b, x[0], x[1], false))},
         {"quad_shuffle_rotate_down", A(quadNeighbour(b, x[0], x[1], true))}, {"quad_shuffle_rotate_up", A(quadNeighbour(b, x[0], x[1], false))},
         {"quad_sum", A((reduce<nir_op_fadd, 4>(b, x)))}, {"quad_sum.s", A((reduce<nir_op_iadd, 4>(b, x)))}, {"quad_sum.u", A((reduce<nir_op_iadd, 4>(b, x)))},

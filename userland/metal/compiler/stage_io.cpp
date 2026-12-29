@@ -9,6 +9,7 @@
 
 #include "compiler/nir/nir_deref.h"
 
+#include <bit>
 #include <limits>
 
 namespace compiler {
@@ -298,6 +299,24 @@ nir_def *Translator::view(uint32_t member) {
     return nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, shader::viewOffset + member), .base = 0, .range = shader::pushConstantBytesFor(key.amplification));
 }
 
+// Where every row of a threadgroup has whole simdgroups, or it is a single column of them, a thread's place is its lane and a number that its
+// simdgroup shares. Only the products of matrices gain from that, see products.cpp.
+std::optional<unsigned> Translator::neighbours() {
+    if (alongAxis) return *alongAxis;
+    alongAxis.emplace();
+    auto multiplies = [](const llvm::Function &f) { return f.getName().contains("simdgroup_matrix_8x8_multiply"); };
+    if (entry.stage != shader::Stage::Compute || key.tile || std::ranges::none_of(module, multiplies)) return {};
+    const unsigned width = key.threads[0] ? key.threads[0] : entry.threads[0], height = key.threads[0] ? key.threads[1] : entry.threads[1];        // zero where open
+    if (!(key.refuted & shader::WideRows) && !(width % simdgroupThreads)) {
+        stage.assumes |= shader::WideRows;
+        *alongAxis = 0;
+    } else if (!(key.refuted & shader::TallColumns) && width <= 1 && !(height % simdgroupThreads)) {
+        stage.assumes |= shader::TallColumns;
+        *alongAxis = 1;
+    }
+    return *alongAxis;
+}
+
 nir_def *Translator::systemValue(llvm::StringRef kind) {
     auto is = [&](const char *name) { return kind == name; };
     if (kind.contains("simdgroup") || is("thread_execution_width")) stage.threadExecutionWidth = simdgroupThreads;
@@ -305,7 +324,12 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
         stage.arguments.readsGrid = 1;
         return recordWords(stage.arguments.gridOffset() + member, 3);
     };
-    auto sizeHere = [&] {                              // less at the far edges of a grid that is not whole threadgroups
+    const uint16_t *required = key.threads[0] ? key.threads : entry.threads;
+    auto sizeHere = [&]() -> nir_def * {               // less at the far edges of a grid that is not whole threadgroups
+        if (entry.stage == shader::Stage::Compute && !key.tile && required[0] && !(key.refuted & shader::WholeGroups)) {
+            stage.assumes |= shader::WholeGroups;
+            return nir_imm_ivec3(&b, required[0], required[1], required[2]);
+        }
         nir_def *threads = grid(offsetof(shader::Grid, threads)), *size = nir_load_workgroup_size(&b);
         nir_def *left = nir_isub(&b, threads, nir_imul(&b, nir_load_workgroup_id(&b), size));
         return nir_bcsel(&b, nir_ieq_imm(&b, nir_channel(&b, threads, 0), 0), size, nir_umin(&b, size, left));
@@ -360,12 +384,26 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
             if (is("render_target_array_index")) return imageblockWords(offsetof(shader::Imageblock, layer), 1);
         }
         if (nir_def *value = launchedGrid ? launched(kind) : nullptr) return value;
-        if (is("thread_position_in_grid")) return nir_load_global_invocation_id(&b, 32);
-        if (is("thread_position_in_threadgroup")) return nir_load_local_invocation_id(&b);
+        auto withLane = [&](nir_def *x, uint32_t most) {                                               // the simdgroup has all of 32 neighbours
+            return nir_ior(&b, nir_as_uniform(&b, nir_iand_imm(&b, x, most & ~(simdgroupThreads - 1))), nir_load_subgroup_invocation(&b));
+        };
+        auto known = [&](nir_def *at, uint32_t most) {
+            const auto along = neighbours();
+            if (!along) return at;
+            stage.threadExecutionWidth = simdgroupThreads;
+            nir_def *numbers[3];
+            for (unsigned i = 0; i < 3; ++i) numbers[i] = i == *along ? withLane(nir_channel(&b, at, i), most) : nir_as_uniform(&b, nir_channel(&b, at, i));
+            return nir_vec(&b, numbers, 3);
+        };
+        if (is("thread_position_in_grid")) return known(nir_load_global_invocation_id(&b, 32), ~0u);
+        if (is("thread_position_in_threadgroup")) return known(nir_load_local_invocation_id(&b), mostThreads - 1);
         if (is("thread_index_in_threadgroup")) {
             nir_def *size = sizeHere(), *at = nir_load_local_invocation_id(&b);
             nir_def *row = nir_iadd(&b, nir_imul(&b, nir_channel(&b, at, 2), nir_channel(&b, size, 1)), nir_channel(&b, at, 1));
-            return nir_iadd(&b, nir_imul(&b, row, nir_channel(&b, size, 0)), nir_channel(&b, at, 0));
+            nir_def *index = nir_iadd(&b, nir_imul(&b, row, nir_channel(&b, size, 0)), nir_channel(&b, at, 0));
+            if (!neighbours()) return index;
+            stage.threadExecutionWidth = simdgroupThreads;
+            return withLane(index, mostThreads - 1);
         }
         if (is("threadgroup_position_in_grid")) return nir_load_workgroup_id(&b);
         if (is("threadgroups_per_grid")) return nir_load_num_workgroups(&b);
@@ -384,7 +422,8 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
             if (is("stage_in_grid_size")) region = nir_iadd_imm(&b, region, 3 * sizeof(uint32_t));
             return nir_load_global(&b, 3, 32, region, .align_mul = 4);
         }
-        if (is("simdgroup_index_in_threadgroup")) return nir_udiv(&b, systemValue("thread_index_in_threadgroup"), nir_load_subgroup_size(&b));
+        if (is("simdgroup_index_in_threadgroup") && neighbours()) return nir_ushr_imm(&b, nir_as_uniform(&b, systemValue("thread_index_in_threadgroup")), std::countr_zero(simdgroupThreads));
+        if (is("simdgroup_index_in_threadgroup")) return nir_as_uniform(&b, nir_udiv(&b, systemValue("thread_index_in_threadgroup"), nir_load_subgroup_size(&b)));
         if (is("simdgroups_per_threadgroup")) return groupsIn(&b, sizeHere(), nir_load_subgroup_size(&b));
         if (is("dispatch_simdgroups_per_threadgroup")) return groupsIn(&b, nir_load_workgroup_size(&b), nir_load_subgroup_size(&b));
         if (is("quadgroup_index_in_threadgroup")) return nir_ushr_imm(&b, systemValue("thread_index_in_threadgroup"), 2);

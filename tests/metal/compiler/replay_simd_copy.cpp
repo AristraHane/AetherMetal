@@ -11,6 +11,7 @@
 #include "compiler/nir/nir_constant_expressions.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <cstdio>
 #include <iostream>
@@ -25,6 +26,7 @@
             std::abort();                                                                                                        \
         }                                                                                                                        \
     } while (0)
+#include "replay_address.h"
 using Cell = std::array<nir_const_value, NIR_MAX_VEC_COMPONENTS>;
 namespace {
 static constexpr uint64_t records = 0x1000, status = 0x103040000ull, input = 0x104030000ull, output = 0x105000000ull,
@@ -37,10 +39,10 @@ struct Memory {
     std::array<uint64_t, 4> args{status, input, output, config};
     std::array<int64_t, 8> shape;
     std::array<unsigned char, 8192> seed{}, tile{}, actual{}, want{};
-    std::array<unsigned char, 8192> sharedWritten{}, sharedRead{}, sharedExpected{}, written{}, expected{};
-    std::array<unsigned, 8192> read{}, permitted{};
+    std::array<unsigned char, 8192> sharedWritten{}, sharedExpected{}, written{}, expected{};
+    std::array<unsigned, 8192> read{}, permitted{}, sharedRead{}, sharedPermitted{};
     unsigned valid = 0;
-    Memory(std::array<int64_t, 8> params, unsigned size, bool flat, bool edge) : shape(params) {
+    Memory(std::array<int64_t, 8> params, unsigned size, bool flat, bool edge, unsigned mask) : shape(params) {
         actual.fill(0xaf);
         want.fill(0xaf);
         tile.fill(0xcc);
@@ -63,6 +65,7 @@ struct Memory {
                 auto shared = size * (flat ? x : y * 48 + x * 2);
                 for (unsigned j = 0; j < size; j++) {
                     CHECK(++sharedExpected.at(shared + j) == 1);
+                    sharedPermitted.at(shared + j)++;
                     CHECK(++expected.at(dst + j) == 1);
                     if (u >= 0 && v >= 0 && u < sw && v < sh) {
                         auto off = size * (flat ? u : v * sp + u * 3) + j;
@@ -72,6 +75,46 @@ struct Memory {
                         want.at(dst + j) = 0;
                 }
             }
+        // Each active lane may issue four runs together. A missing element
+        // uses the first valid element as a placeholder. A whole missing
+        // run in the full batch path uses the first valid run. Independently
+        // account for every such byte, including repeated reads. No access
+        // at all is valid when the source has zero width or height.
+        const int64_t run = std::min(4u, 16 / size), live = std::popcount(mask);
+        const int64_t runs = (w + run - 1) / run;
+        CHECK(live && run);
+        for (int64_t rank = 0; rank < live; ++rank) {
+            for (int64_t first = rank; first < runs * h; first += 4 * live) {
+                bool whole = sw >= run && sh;
+                unsigned skipped = 0, tail = 0;
+                for (unsigned t = 0; t < 4; ++t) {
+                    const int64_t at = first + t * live;
+                    const int64_t x = (at % runs) * run, y = at / runs;
+                    unsigned inside = 0;
+                    for (int64_t n = 0; n < run; ++n) {
+                        const bool valid = x + n < w && y < h;
+                        const int64_t u = x + n + ox, v = y + oy;
+                        const bool source = u >= 0 && u < sw && v >= 0 && v < sh;
+                        inside += valid && source;
+                        tail += !valid;
+                        skipped += !valid || (!edge && !source);
+                    }
+                    whole &= inside == run || (!inside && !edge);
+                }
+                for (unsigned j = 0; j < size; ++j) {
+                    sharedPermitted.at(j) += tail;
+                    if (!sw || !sh)
+                        continue;
+                    if (whole && !tail) {
+                        CHECK(skipped % run == 0);
+                        for (int64_t n = 0; n < run; ++n)
+                            permitted.at(n * (flat ? 1 : 3) * size + j) += skipped / run;
+                    } else {
+                        permitted.at(j) += skipped;
+                    }
+                }
+            }
+        }
     }
     void load(bool shared, uint64_t address, Cell &out, unsigned bits, unsigned count) {
         if (!shared && address >= records && address < records + 32) {
@@ -95,7 +138,7 @@ struct Memory {
         for (unsigned i = 0; i < bits / 8; i++) {
             if (shared) {
                 CHECK(sharedWritten[address + i] == 1);
-                CHECK(++sharedRead[address + i] == 1);
+                CHECK(++sharedRead[address + i] <= sharedPermitted[address + i]);
             } else
                 CHECK(++read[address + i] <= permitted[address + i]);
         }
@@ -124,7 +167,7 @@ struct Memory {
     void check(unsigned mask) {
         CHECK(read == permitted);
         CHECK(written == expected && want == actual);
-        CHECK(sharedExpected == sharedRead && sharedExpected == sharedWritten);
+        CHECK(sharedPermitted == sharedRead && sharedExpected == sharedWritten);
         CHECK(valid == mask);
     }
 };
@@ -195,7 +238,8 @@ struct Run {
             break;
         }
         case nir_intrinsic_load_deref: {
-            memory.load(false, src(0), out(), i->def.bit_size, i->def.num_components);
+            const auto address = replay::readAddress(i->src[0], data(i->src[0]), i->def.num_components * i->def.bit_size / 8);
+            memory.load(false, address, out(), i->def.bit_size, i->def.num_components);
             break;
         }
         case nir_intrinsic_load_shared:
@@ -236,12 +280,8 @@ struct Run {
                 }
                 case nir_instr_type_deref: {
                     auto *d = nir_instr_as_deref(op);
-                    auto addr = get(d->parent);
-                    if (d->deref_type != nir_deref_type_cast) {
-                        CHECK(d->deref_type == nir_deref_type_array || d->deref_type == nir_deref_type_ptr_as_array);
-                        addr += get(d->arr.index) * nir_deref_instr_array_stride(d);
-                    }
-                    regs.at(d->def.index)[0].u64 = addr;
+                    const auto index = d->deref_type == nir_deref_type_cast ? 0 : get(d->arr.index);
+                    replay::deref(d, regs.at(d->def.index), data(d->parent), index);
                     break;
                 }
                 case nir_instr_type_intrinsic:
@@ -281,42 +321,51 @@ int main() {
                                        {4, 5, 0, 3, 0, 0, 53, 57},
                                        {7, 2, 5, 4, int64_t(1) << 40, 2, 17, 33},
                                        {5, 7, 4, 6, -1, -(int64_t(1) << 40), 24, 28},
-                                       {1, 1, 1, 1, 0, 0, 1, 1}};
+                                       {1, 1, 1, 1, 0, 0, 1, 1},
+                                       {5, 0, 8, 4, 1, 1, 48, 37},
+                                       {7, 3, 9, 0, 1, 1, 48, 37},
+                                       {8, 4, 1, 3, -2, 0, 8, 32},
+                                       {16, 6, 16, 6, 24, 0, 64, 64},
+                                       {16, 6, 16, 6, 0, 0, 64, 64}};
     while (std::cin >> path >> size >> flat >> edge) {
         CHECK(size >= 1 && size <= 16 && edge <= 1 && flat <= 1);
-        llvm::LLVMContext context;
-        auto bytes = llvm::MemoryBuffer::getFile(path);
-        CHECK(bytes);
-        auto module = llvm::parseBitcodeFile((*bytes)->getMemBufferRef(), context);
-        CHECK(module);
-        auto entry = compiler::readEntryPoint(**module);
-        shader::CompileKey key{};
-        key.stage = shader::Stage::Compute;
-        key.samples = key.amplification = 1;
-        auto result = compiler::Translator(entry, **module, key, generator.options()).run();
-        CHECK(result.stage.threadExecutionWidth == 32 && result.stages.size() == 1);
-        for (unsigned wave : {32, 64, 128}) {
-            auto *shader = nir_shader_clone(nullptr, result.stages.front());
-            compiler::splitWaves(shader, wave, 32);
-            auto *impl = nir_shader_get_entrypoint(shader);
-            nir_index_ssa_defs(impl);
-            for (unsigned i = 0; i < std::size(masks); i++)
-                for (unsigned j = 0; j < (flat ? 1 : std::size(shapes)); j++) {
-                    unsigned mask = masks[i];
-                    Memory mem(shapes[j], size, flat, edge);
-                    std::vector<Run> lanes;
-                    for (unsigned k = 0; k < 32; k++)
-                        if (mask & (1u << k))
-                            lanes.emplace_back(impl, mem, mask, (i % (wave / 32)) * 32 + k);
-                    for (unsigned count = 0; count < 7; count++)
-                        for (auto &lane : lanes)
-                            CHECK(lane.resume() == (count < 6));
-                    mem.check(mask);
-                    tasks++;
-                }
-            ralloc_free(shader);
+        for (unsigned refuted : {0u, unsigned(shader::EveryAssumption)}) {
+            llvm::LLVMContext context;
+            auto bytes = llvm::MemoryBuffer::getFile(path);
+            CHECK(bytes);
+            auto module = llvm::parseBitcodeFile((*bytes)->getMemBufferRef(), context);
+            CHECK(module);
+            auto entry = compiler::readEntryPoint(**module);
+            shader::CompileKey key{};
+            key.stage = shader::Stage::Compute;
+            key.refuted = refuted;
+            key.samples = key.amplification = 1;
+            auto result = compiler::Translator(entry, **module, key, generator.options()).run();
+            CHECK(result.stage.threadExecutionWidth == 32 && result.stages.size() == 1);
+            CHECK(!(result.stage.assumes & refuted));
+            for (unsigned wave : {32, 64, 128}) {
+                auto *shader = nir_shader_clone(nullptr, result.stages.front());
+                compiler::splitWaves(shader, wave, 32);
+                auto *impl = nir_shader_get_entrypoint(shader);
+                nir_index_ssa_defs(impl);
+                for (unsigned i = 0; i < std::size(masks); i++)
+                    for (unsigned j = 0; j < (flat ? 1 : std::size(shapes)); j++) {
+                        unsigned mask = masks[i];
+                        Memory mem(shapes[j], size, flat, edge, mask);
+                        std::vector<Run> lanes;
+                        for (unsigned k = 0; k < 32; k++)
+                            if (mask & (1u << k))
+                                lanes.emplace_back(impl, mem, mask, (i % (wave / 32)) * 32 + k);
+                        for (unsigned count = 0; count < 7; count++)
+                            for (auto &lane : lanes)
+                                CHECK(lane.resume() == (count < 6));
+                        mem.check(mask);
+                        tasks++;
+                    }
+                ralloc_free(shader);
+            }
+            ralloc_free(result.stages.front());
         }
-        ralloc_free(result.stages.front());
     }
     CHECK(tasks && std::cin.eof());
     std::cout << "PASS " << tasks << " staged NIR executions, dynamic shapes and offsets, 6 barriers per lane, 3 wave sizes\n";

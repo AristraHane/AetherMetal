@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Types, addresses, loads and stores. Everything is laid out as LLVM's data layout says, because functions reach the same bytes
 // through different types.
+#include "arithmetic.h"
+#include "products.h"
 #include "translator.h"
 
+#include <llvm/Analysis/SimplifyQuery.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 
 #include "compiler/nir/nir_deref.h"
@@ -24,17 +28,12 @@ nir_deref_instr *asDeref(nir_def *def) {
     return instruction->type == nir_instr_type_deref ? nir_instr_as_deref(instruction) : nullptr;
 }
 
-bool nonNegative(const llvm::Value *index) {
+bool nonNegative(const llvm::Value *index, const llvm::DataLayout &layout) {
     if (auto *c = dyn_cast<llvm::ConstantInt>(index)) return !c->isNegative();
-    return isa<llvm::ZExtInst>(index);
-}
-
-// Whether the pointer is into a buffer the entry point was given, by offsets from where that starts.
-bool fromBufferStart(const llvm::Value *pointer, const llvm::Function *entry) {
-    auto *base = pointer->stripPointerCasts();
-    while (auto *gep = dyn_cast<llvm::GEPOperator>(base)) base = gep->getPointerOperand()->stripPointerCasts();
-    auto *argument = dyn_cast<llvm::Argument>(base);
-    return argument && argument->getParent() == entry;
+    if (isa<llvm::ZExtInst>(index)) return true;
+    llvm::SimplifyQuery query(layout);
+    query.CanUseUndef = false;
+    return llvm::isKnownNonNegative(index, query);
 }
 
 constexpr auto shaderMemory = nir_variable_mode(nir_var_function_temp | nir_var_shader_temp), named = nir_variable_mode(shaderMemory | nir_var_uniform);
@@ -132,11 +131,9 @@ nir_def *Translator::address(const llvm::GEPOperator &gep) {
     if (gep.hasAllZeroIndices()) return def(base);
     auto *d = asDeref(def(base));
     const bool buffer = mode(base) == nir_var_mem_global;
-    // Offsets into a buffer are added without a sign, in 32 bits; they are exact from its start but not from its middle, which is also
-    // where a constant that is negative tells the start to be: the application bound the buffer with an offset.
-    const auto back = [](const llvm::Use &i) { auto *k = dyn_cast<llvm::ConstantInt>(i); return k && k->isNegative(); };
-    if (buffer && (llvm::any_of(gep.indices(), back) ||
-                   (!fromBufferStart(base, entry.function) && !llvm::all_of(gep.indices(), [](const llvm::Use &i) { return nonNegative(i); })))) {
+    // Turnip adds a deref's byte offset to its base as an unsigned 32-bit value. Even an inbounds GEP can
+    // step backwards from a buffer bound at a nonzero offset. Keep such address arithmetic in 64 bits.
+    if (buffer && !llvm::all_of(gep.indices(), [&](const llvm::Use &i) { return nonNegative(i, layout); })) {
         nir_def *sum = def(base);
         for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep); it != end; ++it) {
             uint64_t scale = 1;
@@ -226,7 +223,22 @@ unsigned Translator::access(const llvm::Value *p, uint64_t bytes) {
     llvm::APInt offset(64, 0);
     auto *base = p->stripAndAccumulateConstantOffsets(layout, offset, true);
     auto *a = dyn_cast<llvm::Argument>(base);
-    const bool readable = a && !offset.isNegative() && offset.getZExtValue() + bytes <= a->getDereferenceableBytes();
+    uint64_t size = a ? a->getDereferenceableBytes() : 0;
+    // A buffer holds one of its type at least, says Metal: that is what its validation asks for.
+    if (a && a->getParent() == entry.function)
+        for (auto &input : entry.inputs)
+            if (input.argument == a && input.kind() == "buffer") size = std::max<uint64_t>(size, uint64_t(std::clamp<int64_t>(input.value("arg_type_size").value_or(0), 0, shader::mostAhead)));
+    bool readable = a && !offset.isNegative() && offset.getZExtValue() + bytes <= size;
+    // It may be the first of an array. The type does not say how long that is, and the driver sees whether there is memory.
+    if (a && !readable && !offset.isNegative() && offset.getZExtValue() + bytes <= uint64_t(shader::mostAhead) && a->getParent() == entry.function
+        && entry.stage == shader::Stage::Compute && !key.tile && !(key.refuted & shader::LongParameters))
+        for (auto &input : entry.inputs)
+            if (input.argument == a && input.kind() == "buffer" && input.count() == 1 && input.location() < 31) {
+                stage.assumes |= shader::LongParameters;
+                stage.readsAhead |= 1u << input.location();
+                stage.aheadBytes = std::max(stage.aheadBytes, uint32_t(offset.getZExtValue() + bytes));
+                readable = true;
+            }
     return ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | (readable ? ACCESS_CAN_SPECULATE : 0);
 }
 
@@ -448,18 +460,11 @@ bool reachesScratchByIndex(nir_shader *shader) {
 // Metal's front end leaves loops over the bytes of a variable, to clear the padding of a structure for one, for its back end to unroll.
 // With them gone the places in scratch memory are known, and what is there fits in registers after all.
 void leaveScratch(nir_shader *shader) {
-    bool progress;
-    do {
-        progress = false;
-        NIR_PASS(progress, shader, nir_opt_copy_prop);
-        NIR_PASS(progress, shader, nir_opt_dce);
-        NIR_PASS(progress, shader, nir_opt_dead_cf);
-        NIR_PASS(progress, shader, nir_opt_cse);
-        NIR_PASS(progress, shader, nir_opt_algebraic);
-        NIR_PASS(progress, shader, nir_opt_constant_folding);
-        NIR_PASS(progress, shader, nir_opt_loop_unroll);
-    } while (progress);
-    if (!reachesScratchByIndex(shader)) NIR_PASS(_, shader, nir_lower_scratch_to_var);
+    unrollLoops(shader);
+    if (reachesScratchByIndex(shader)) return;
+    NIR_PASS(_, shader, nir_lower_scratch_to_var);
+    NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+    NIR_PASS(_, shader, nir_opt_copy_prop);
 }
 
 // Where the variables start, for none to be at zero, the null pointer. Threadgroup memory has nothing to spare for that: a function may
@@ -469,7 +474,89 @@ unsigned firstOffset(nir_shader *shader, nir_variable_mode mode) {
     return 0;
 }
 
+// A number that is one constant in a loop's first turn and another in all later ones.
+bool changesOnce(nir_phi_instr *phi) {
+    bool each = exec_list_length(&phi->srcs) == 2 && phi->def.num_components == 1;
+    nir_foreach_phi_src(from, phi) each &= nir_src_is_const(from->src);
+    return each;
+}
+
+// Whether a number follows from nothing but those of the loop that begins with this block.
+bool followsFrom(nir_block *header, nir_def *def, unsigned depth = 0) {
+    auto *instruction = nir_def_instr(def);
+    if (instruction->type == nir_instr_type_load_const) return true;
+    if (instruction->type == nir_instr_type_phi) return instruction->block == header && changesOnce(nir_instr_as_phi(instruction));
+    if (instruction->type != nir_instr_type_alu || depth > 4) return false;
+    auto *alu = nir_instr_as_alu(instruction);
+    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) if (!followsFrom(header, alu->src[i].src.ssa, depth + 1)) return false;
+    return true;
+}
+
+// LLVM makes a loop of two turns ask whether this is the first one, by a constant that its end hands to its start. Mesa knows the number of
+// turns only where something counts them.
+bool countTurns(nir_function_impl *impl, struct exec_list *list) {
+    bool progress = false;
+    foreach_list_typed(nir_cf_node, node, node, list) {
+        if (node->type == nir_cf_node_if) {
+            auto *choice = nir_cf_node_as_if(node);
+            progress |= countTurns(impl, &choice->then_list) | countTurns(impl, &choice->else_list);
+        }
+        if (node->type != nir_cf_node_loop) continue;
+        auto *loop = nir_cf_node_as_loop(node);
+        progress |= countTurns(impl, &loop->body);
+        auto *header = nir_loop_first_block(loop), *before = nir_cf_node_as_block(nir_cf_node_prev(node));
+        if (nir_loop_has_continue_construct(loop) || nir_block_num_preds(header) != 2) continue;
+        bool twice = false;
+        foreach_list_typed(nir_cf_node, inner, node, &loop->body)
+            if (inner->type == nir_cf_node_if) {
+                auto *choice = nir_cf_node_as_if(inner);
+                const bool leaves = nir_block_ends_in_break(nir_if_last_then_block(choice)) || nir_block_ends_in_break(nir_if_last_else_block(choice));
+                twice |= leaves && !nir_src_is_const(choice->condition) && followsFrom(header, choice->condition.ssa);
+            }
+        if (!twice) continue;
+        nir_builder b = nir_builder_at(nir_before_block(header));
+        auto *turn = nir_phi_instr_create(b.shader);
+        nir_def_init(&turn->instr, &turn->def, 1, 32);
+        b.cursor = nir_after_phis(header);
+        nir_def *next = nir_iadd_imm(&b, &turn->def, 1), *first = nir_ieq_imm(&b, &turn->def, 0);
+        nir_foreach_phi_safe(phi, header) {
+            if (!changesOnce(phi)) continue;
+            nir_const_value values[2];
+            nir_foreach_phi_src(from, phi) values[from->pred != before] = nir_src_as_const_value(from->src)[0];
+            const unsigned bits = phi->def.bit_size;
+            nir_def_replace(&phi->def, nir_bcsel(&b, first, nir_build_imm(&b, 1, bits, &values[0]), nir_build_imm(&b, 1, bits, &values[1])));
+        }
+        b.cursor = nir_after_block(before);
+        nir_def *zero = nir_imm_int(&b, 0);
+        util_dynarray_foreach(&header->predecessors, nir_block *, from) nir_phi_instr_add_src(turn, *from, *from == before ? zero : next);
+        nir_instr_insert(nir_before_block(header), &turn->instr);
+        loop->control = nir_loop_control_unroll;
+        progress = true;
+    }
+    return progress;
+}
+
 }  // namespace
+
+void unrollLoops(nir_shader *shader) {
+    bool progress;
+    do {
+        progress = false;
+        nir_foreach_function_impl(impl, shader) {
+            const bool counted = countTurns(impl, &impl->body);
+            progress |= nir_progress(counted, impl, nir_metadata_control_flow);
+        }
+        NIR_PASS(progress, shader, nir_lower_vars_to_ssa);
+        NIR_PASS(progress, shader, nir_opt_copy_prop);
+        NIR_PASS(progress, shader, nir_opt_remove_phis);
+        NIR_PASS(progress, shader, nir_opt_dce);
+        NIR_PASS(progress, shader, nir_opt_dead_cf);
+        NIR_PASS(progress, shader, nir_opt_cse);
+        NIR_PASS(progress, shader, nir_opt_algebraic);
+        NIR_PASS(progress, shader, nir_opt_constant_folding);
+        NIR_PASS(progress, shader, nir_opt_loop_unroll);
+    } while (progress);
+}
 
 bool Translator::readTable(nir_builder *b, nir_intrinsic_instr *load) {
     if (load->intrinsic != nir_intrinsic_load_deref) return false;
@@ -491,6 +578,7 @@ void Translator::lowerMemory() {
     bool progress;
     do {
         progress = false;
+        NIR_PASS(progress, shader, nir_opt_dce);       // before the next, which cannot bear a load that nobody reads
         NIR_PASS(progress, shader, nir_opt_deref);
         NIR_PASS(progress, shader, nir_opt_memcpy);
         NIR_PASS(progress, shader, nir_lower_var_copies);
@@ -526,10 +614,25 @@ void Translator::lowerMemory() {
     if (shader::computes(entry.stage)) {
         NIR_PASS(_, shader, nir_lower_vars_to_explicit_types, nir_var_mem_shared, layoutOf);
         stage.threadgroupBytes = align(shader->info.shared_size, 16);
-        if (stage.arguments.threadgroupBuffers || (stage.arguments.imageblock && sharesImageblock())) shader->info.shared_size = std::max(shader->info.shared_size, 1u);       // more comes with each dispatch
+        if (stage.arguments.threadgroupBuffers || (stage.arguments.imageblock && sharesImageblock())) {        // more comes with each dispatch
+            shader->info.shared_size = std::max(shader->info.shared_size, 1u);
+            shader->info.cs.has_variable_shared_mem = entry.stage != shader::Stage::Compute || key.tile || key.refuted & shader::LowMemoryOnly;
+            if (!shader->info.cs.has_variable_shared_mem) stage.assumes |= shader::LowMemoryOnly;
+        }
         NIR_PASS(_, shader, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
     }
     NIR_PASS(_, shader, nir_remove_dead_variables, nir_variable_mode(constant | nir_var_shader_temp | nir_var_mem_shared | nir_var_uniform), nullptr);
+    NIR_PASS(_, shader, nir_opt_constant_folding);
+    NIR_PASS(_, shader, nir_opt_copy_prop);
+    multiplyMatrices(shader);
+    if (const auto packed = shader::Packed::of(key.packed); packed.shift &&
+        !packGroups(shader, key.threads, packed.shift, packed.axis, shader::packedStrideOffset, shader::pushConstantBytes))
+        throw Refusal("The threadgroups of this function cannot share a wave");
+    readParametersAhead();
+    readThroughDescriptors();
+    mendNumbers(shader);
+    orderSums(shader);
+    if (entry.stage == shader::Stage::Compute) NIR_PASS(_, shader, nir_opt_gcm, true);                  // branches side by side often work out the same place
 }
 
 }  // namespace compiler

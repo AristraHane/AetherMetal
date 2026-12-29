@@ -166,13 +166,44 @@
     _arguments.rewrite();
 }
 
+// What a dispatch of KERNEL has with threadgroups or, for want of its own, imageblocks of SIZE.
+- (uint32_t)threadgroupBytes:(AdrenoComputePipeline *)kernel size:(const uint32_t *)size __attribute__((objc_direct)) {
+    if (!kernel) return 0;
+    const shader::Arguments &used = kernel->_kernel.arguments;
+    const uint32_t bytes = ((kernel->_threadgroupBytes + 15) & ~15u) + _arguments.threadgroupBytes(used);
+    return used.imageblock ? bytes + (_imageblock[0] ?: size[0]) * (_imageblock[1] ?: size[1]) * kernel->_kernel.imageblockBytes : bytes;
+}
+
+// The shader::Assumptions of KERNEL that a dispatch over GRID threads, zero where unknown, does not bear out. Where its rows are not
+// wide the answer is also about TallColumns, which the variant of KERNEL for that case goes by.
+- (uint32_t)refutedFor:(AdrenoComputePipeline *)kernel size:(const uint32_t *)size grid:(const uint32_t *)grid __attribute__((objc_direct)) {
+    const uint32_t assumed = kernel ? kernel->_assumes : 0;
+    uint32_t refuted = 0;
+    if (assumed & shader::LowMemoryOnly && [self threadgroupBytes:kernel size:size] > shader::lowThreadgroupMemory) refuted |= shader::LowMemoryOnly;
+    // A threadgroup at the edge of a grid has what is left.
+    const auto whole = [&](unsigned axis) { return grid[axis] && !(size[axis] % kernel.threadExecutionWidth) && !(grid[axis] % kernel.threadExecutionWidth); };
+    if (assumed & (shader::WideRows | shader::TallColumns)) {
+        if (assumed & shader::WideRows && !whole(0)) refuted |= shader::WideRows;
+        if ((assumed & shader::TallColumns || refuted & shader::WideRows) && !(size[0] == 1 && whole(1))) refuted |= shader::TallColumns;
+    }
+    if (assumed & shader::WholeGroups)
+        for (unsigned i = 0; i < 3; ++i) if (!grid[i] || !size[i] || grid[i] % size[i]) refuted |= shader::WholeGroups;
+    if (assumed & shader::BuffersApart && _arguments.overlap(kernel->_readsApart, kernel->_writesApart)) refuted |= shader::BuffersApart;
+    if (assumed & shader::LongParameters && !_arguments.reach(kernel->_readsAhead, kernel->_aheadBytes)) refuted |= shader::LongParameters;
+    return refuted;
+}
+
 - (void)dispatch:(const adreno::Dispatch &)asked indirect:(AdrenoBuffer *)indirect __attribute__((objc_direct)) {
     if (!_pipeline) return [_owner fail:@"a dispatch without a compute pipeline"];
     Hazards &hazards = _owner->_hazards;
     if (_arguments.changed()) _coded = [_pipeline pipelineForCodedTextures:_arguments.coded(_pipeline->_kernel.arguments) in:_owner];
     const uint32_t *size = asked.threadsPerThreadgroup;
     AdrenoComputePipeline *fitting = [_coded pipelineForThreadgroup:MTLSizeMake(size[0], size[1], size[2]) in:_owner];
+    if (fitting && fitting->_assumes)
+        fitting = [fitting pipelineWithout:[self refutedFor:fitting size:size grid:asked.threadsPerGrid[0] ? asked.threadsPerGrid : size] in:_owner];
     if (!fitting) return;
+    if (AdrenoComputePipeline *made = [fitting madeFor:asked bytes:[self threadgroupBytes:fitting size:size]]; made && ![self refutedFor:made size:size grid:size])
+        fitting = made;
     const shader::Arguments &used = fitting->_kernel.arguments;
 
     _arguments.forEachCopy(used, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { [self refresh:texture written:written]; });
@@ -215,6 +246,12 @@
     }
     adreno::Dispatch dispatch = asked;
     dispatch.threadgroupBytes = shared;
+    if (const auto packed = shader::Packed::of(fitting->_packed); packed.shift) {
+        dispatch.threadsPerThreadgroup[2] <<= packed.shift;
+        dispatch.threadgroups[packed.axis] >>= packed.shift;
+        dispatch.threadgroupBytes <<= packed.shift;
+        if (shared) vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::packedStrideOffset, sizeof shared, &shared);
+    }
     adreno::dispatch(_commands, dispatch);
 }
 
@@ -256,6 +293,9 @@
     adreno::Device *gpu = _device->_gpu;
     if (!adreno::canPatchCommands(gpu)) return [_owner failWithoutMemoryFor:@"indirect dispatch pipeline"];
     AdrenoComputePipeline *kernel = [_pipeline pipelineForCodedTextures:_arguments.coded(_pipeline->_kernel.arguments) in:_owner];
+    const uint32_t exact[3] = {uint32_t(_pipeline->_requiredThreads.width), uint32_t(_pipeline->_requiredThreads.height), uint32_t(_pipeline->_requiredThreads.depth)};
+    const uint32_t unknown[3] = {};
+    kernel = [kernel pipelineWithout:[self refutedFor:kernel size:exact grid:unknown] in:_owner];
     if (!kernel) return;
     const auto &stage = kernel->_kernel;
     const auto &used = stage.arguments;
@@ -333,6 +373,7 @@
         const shader::Arguments &used = asked->_kernel.arguments;
         if (used.imageblock) return logRefusal(@"an imageblock in an indirect command buffer");
         AdrenoComputePipeline *pipeline = [asked pipelineForCodedTextures:_arguments.coded(used) in:_owner];
+        pipeline = [pipeline pipelineWithout:shader::EveryAssumption in:_owner];                    // only the GPU knows what the commands ask for
         if (!pipeline) return;
         upkeep.retain(asked);
         kernels.push_back({asked, pipeline, (pipeline->_threadgroupBytes + 15) & ~15u, 0});

@@ -72,6 +72,40 @@ For cases with GPU timestamps, median GPU work stayed at 0.94 µs. Some explicit
 were slower on a cold start. These timings measure short submissions and cannot predict
 game frame rates or compute benchmark scores.
 
+### Gen8 driver validation
+
+The 29 December 2026 run on Adreno 840 used the arm64e driver and compiler built from this repository
+through Mesa patch 0044. The system loaded both binaries without profiling. A separate test app used the
+system Metal device and enabled the optional family and archive probes. Its log contained **173 distinct
+passing cases**, zero failures and zero unsupported cases. Matching names against `tests/app` gives all
+135 graphics cases, including the 26 Metal 4 cases. The remaining 38 checks belong to the external
+harness. The counts overlap and should not be added together.
+
+The device reported no rejected GPU memory accesses during those tests. A longer third-party 3D workload
+still triggered rejected reads on this system, including with the descriptor optimization disabled.
+Both sampled scenes rendered without visible corruption. The cause remains open. A visual check cannot
+establish pixel equivalence or rule out rendering errors in other frames.
+
+Run these checks on the Mac after building the host compiler.
+
+```bash
+python3 -B build.py host lab
+JOBS=1 python3 -B tests/metal/compiler/run_signed_offsets.py
+JOBS=1 python3 -B tests/metal/compiler/run_arithmetic.py
+JOBS=1 python3 -B tests/metal/compiler/run_simd_copy.py
+JOBS=1 python3 -B tests/metal/compiler/run_fp16_matrix.py
+JOBS=1 python3 -B tests/metal/compiler/run_dynamic_memory.py
+python3 -B tests/metal/run_arguments.py
+python3 -B tests/metal/run_tile_scratch.py
+bash tests/host.sh
+```
+
+The address test checked loads and stores at 132 offsets, including valid negative indices into a buffer
+bound partway through its allocation. The arithmetic test covered 52 floating-point expressions, 2,304
+integer words and eight invalid indices. Replay verified 12,600 SIMD copies and 210,432 matrices.
+All 18 memory kernels compiled. The optional software Vulkan dispatch test skipped because this host
+does not have `gpu.so`.
+
 ### Results
 
 | Run | Passed | Failed | Unsupported |

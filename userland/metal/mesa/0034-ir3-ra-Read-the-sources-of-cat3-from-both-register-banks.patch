@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Mon, 28 Dec 2026 13:41:00 -0500
+Subject: [PATCH] ir3/ra: Read the sources of cat3 from both register banks
+
+a8xx keeps even and odd registers in separate banks. A cat3 instruction with
+three registers issues at a third of the rate if the first and the third are in
+the same bank, unless the second is in the other one or is the same register as
+one of them. This is measured on Adreno 840; ir3_bank.c has the table.
+
+Let RA look which bank makes fewer of the readers of a register slow, weighted
+by the depth of the loops they are in, and look for a gap there before it takes
+one anywhere. A merge set without a place is judged as a whole. Free registers
+of the wrong bank are still used before anything is moved or evicted, so this
+doesn't add copies or raise the limit on registers.
+
+After RA, exchange the factors of x * y + x if that makes it fast.
+
+Only gen8 is affected. Over a set of 5098 shaders the slow instructions go down
+by 55%, for 0.1% more instructions and 0.2% more registers.
+---
+diff --git a/src/freedreno/ir3/ir3_bank.c b/src/freedreno/ir3/ir3_bank.c
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/ir3/ir3_bank.c
+@@ -0,0 +1,118 @@
++/*
++ * Copyright (c) 2026 @hane.fly
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "ir3_bank.h"
++
++/* a8xx keeps even and odd registers in separate banks, and a cat3 instruction
++ * that has to take its operands from one bank only issues at a third of the
++ * rate. Measured on Adreno 840, with "e" and "o" for even and odd registers and
++ * "c" for a constant or an immediate:
++ *
++ *    full rate:  e,o,e2  e,o,e  e,e2,o  e,c,o  c,any,any  any,any,c
++ *                e,e,e2  e,e2,e2  e,e,e
++ *    a third:    e,e2,e3  e,e2,e  e,c,e2  e,c,e
++ *
++ * That is, sources 1 and 3 must be in different banks unless source 2 is in
++ * the other one or is the same register as one of them. Shared registers are
++ * like constants. The banks of half registers are those of their own numbers.
++ * The bubble is per instruction, however often it is repeated. cat1, cat2 and
++ * cat4 aren't affected.
++ *
++ * ir3 never puts a constant or, unless the destination is one too, a shared
++ * register in source 2, so there is a choice only if all three are ordinary
++ * registers.
++ */
++
++bool
++ir3_bank_matters(struct ir3_instruction *instr)
++{
++   if (instr->block->shader->compiler->gen < 8 ||
++       opc_cat(instr->opc) != 3 || instr->srcs_count != 3)
++      return false;
++
++   switch (instr->opc) {
++   case OPC_DP2ACC:
++   case OPC_DP4ACC:
++   case OPC_WMM:
++   case OPC_WMM_ACCU:
++      /* These haven't been measured. */
++      return false;
++   default:
++      break;
++   }
++
++   foreach_src (src, instr) {
++      if (src->flags & (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_SHARED |
++                        IR3_REG_RELATIV | IR3_REG_ARRAY))
++         return false;
++   }
++
++   return true;
++}
++
++static bool
++same_bank(const unsigned *num, unsigned a, unsigned b)
++{
++   return !((num[a] ^ num[b]) & 1);
++}
++
++static bool
++same_reg(struct ir3_instruction *instr, const unsigned *num, unsigned a,
++         unsigned b)
++{
++   unsigned differ = instr->srcs[a]->flags ^ instr->srcs[b]->flags;
++   return num[a] == num[b] && !(differ & IR3_REG_HALF);
++}
++
++/* With the sources in the order a, b, 2. */
++static bool
++conflict(struct ir3_instruction *instr, const unsigned *num, unsigned a,
++         unsigned b)
++{
++   return same_bank(num, a, 2) && same_bank(num, a, b) &&
++          !same_reg(instr, num, a, b) && !same_reg(instr, num, b, 2);
++}
++
++/* The factors of a multiply-add can be exchanged. This helps x * y + x. */
++static bool
++swap_helps(struct ir3_instruction *instr, const unsigned *num)
++{
++   return is_mad(instr->opc) && conflict(instr, num, 0, 1) &&
++          !conflict(instr, num, 1, 0);
++}
++
++bool
++ir3_bank_conflict(struct ir3_instruction *instr, const unsigned *num)
++{
++   return conflict(instr, num, 0, 1) && !swap_helps(instr, num);
++}
++
++/* Exchange the factors of the multiply-adds that are faster that way. */
++bool
++ir3_opt_bank(struct ir3 *ir, struct ir3_shader_variant *v)
++{
++   bool progress = false;
++
++   if (v->compiler->gen < 8)
++      return false;
++
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list) {
++         if (!ir3_bank_matters(instr))
++            continue;
++
++         unsigned num[3];
++         foreach_src_n (src, n, instr)
++            num[n] = src->num;
++
++         if (swap_helps(instr, num)) {
++            SWAP(instr->srcs[0], instr->srcs[1]);
++            progress = true;
++         }
++      }
++   }
++
++   return progress;
++}
+diff --git a/src/freedreno/ir3/ir3_bank.h b/src/freedreno/ir3/ir3_bank.h
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/ir3/ir3_bank.h
+@@ -0,0 +1,21 @@
++/*
++ * Copyright (c) 2026 @hane.fly
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef IR3_BANK_H_
++#define IR3_BANK_H_
++
++#include "ir3_shader.h"
++
++/* Does the speed of the instruction depend on which registers it reads? */
++bool ir3_bank_matters(struct ir3_instruction *instr);
++
++/* Is it slow with its sources in the registers num[], counted in units of the
++ * size of each source? Only for instructions for which ir3_bank_matters().
++ */
++bool ir3_bank_conflict(struct ir3_instruction *instr, const unsigned *num);
++
++bool ir3_opt_bank(struct ir3 *ir, struct ir3_shader_variant *v);
++
++#endif /* IR3_BANK_H_ */
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -19,6 +19,7 @@
+ 
+ #include "instr-a3xx.h"
+ #include "ir3.h"
++#include "ir3_bank.h"
+ #include "ir3_context.h"
+ #include "ir3_ra.h"
+ 
+@@ -6232,6 +6233,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+    IR3_PASS(ir, ir3_remove_noop_subreg_moves);
+    IR3_PASS(ir, ir3_postsched, so);
+    IR3_PASS(ir, ir3_merge_rpt, so);
++   IR3_PASS(ir, ir3_opt_bank, so);
+ 
+    IR3_PASS(ir, ir3_legalize_relative);
+    IR3_PASS(ir, ir3_lower_subgroups);
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "ir3_ra.h"
++#include "ir3_bank.h"
+ #include "util/rb_tree.h"
+ #include "util/u_math.h"
+ #include "ir3_shader.h"
+@@ -358,6 +359,11 @@ struct ra_ctx {
+    struct ra_interval *intervals;
+    struct ra_block_state *blocks;
+ 
++   /* For each definition, the instructions whose speed depends on the bank its
++    * register is in. NULL if there are none. See ir3_bank.c.
++    */
++   struct util_dynarray *bank_users;
++
+    bool merged_regs;
+ };
+ 
+@@ -1316,13 +1322,149 @@ ra_update_affinity(unsigned file_size, struct ir3_register *reg,
+    reg->merge_set->preferred_reg = physreg - reg->merge_set_offset;
+ }
+ 
++static void
++collect_bank_users(struct ra_ctx *ctx, struct ir3 *ir)
++{
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list) {
++         /* The other parts of a repeated instruction follow the first. */
++         if (!ir3_bank_matters(instr) ||
++             (ir3_instr_is_rpt(instr) && !ir3_instr_is_first_rpt(instr)))
++            continue;
++
++         if (!ctx->bank_users) {
++            ctx->bank_users = rzalloc_array(ctx, struct util_dynarray,
++                                            ctx->live->definitions_count);
++         }
++
++         ra_foreach_src_n (src, n, instr) {
++            /* Once is enough for a register that is read twice. */
++            if ((n > 0 && instr->srcs[0]->def == src->def) ||
++                (n > 1 && instr->srcs[1]->def == src->def))
++               continue;
++
++            struct util_dynarray *users = &ctx->bank_users[src->def->name];
++            if (!users->mem_ctx)
++               util_dynarray_init(users, ctx);
++            util_dynarray_append(users, instr);
++         }
++      }
++   }
++}
++
++/* Where def is, or will most likely be if reg goes to physreg. */
++static bool
++predict_physreg(struct ra_ctx *ctx, struct ir3_register *def,
++                struct ir3_register *reg, physreg_t physreg, physreg_t *res)
++{
++   struct ra_interval *interval = ra_interval_get(ctx, def);
++
++   if (def == reg) {
++      *res = physreg;
++   } else if (interval->interval.inserted) {
++      *res = ra_interval_get_physreg(interval);
++   } else if (!def->merge_set) {
++      return false;
++   } else if (def->merge_set->preferred_reg != (physreg_t)~0) {
++      *res = def->merge_set->preferred_reg + def->merge_set_offset;
++   } else if (def->merge_set == reg->merge_set) {
++      *res = physreg - reg->merge_set_offset + def->merge_set_offset;
++   } else {
++      return false;
++   }
++
++   return true;
++}
++
++/* How many of the users of def have a bank conflict if reg goes to physreg,
++ * weighted by how often they run.
++ */
++static unsigned
++bank_cost_of_def(struct ra_ctx *ctx, struct ir3_register *def,
++                 struct ir3_register *reg, physreg_t physreg)
++{
++   unsigned cost = 0;
++
++   /* Merge sets keep the definitions that the allocation of shared registers
++    * has removed, and those have no valid name any more.
++    */
++   if (def->name >= ctx->live->definitions_count ||
++       ctx->live->definitions[def->name] != def)
++      return 0;
++
++   util_dynarray_foreach (&ctx->bank_users[def->name],
++                          struct ir3_instruction *, user) {
++      struct ir3_instruction *instr = *user;
++      unsigned num[3];
++      unsigned known = 0;
++
++      ra_foreach_src_n (src, n, instr) {
++         physreg_t src_physreg;
++         if (!predict_physreg(ctx, src->def, reg, physreg, &src_physreg))
++            break;
++         num[n] = src_physreg / reg_elem_size(src);
++         known++;
++      }
++
++      if (known == ARRAY_SIZE(num) && ir3_bank_conflict(instr, num))
++         cost += 1u << (2 * MIN2(instr->block->loop_depth, 4));
++   }
++
++   return cost;
++}
++
++/* The costs of an even and of an odd multiple of alignment. */
++struct bank_choice {
++   unsigned alignment;
++   unsigned cost[2];
++};
++
++/* Compare the banks for reg, which will be offset behind the start of the space
++ * that is looked for. The rest of its merge set follows reg if it hasn't got a
++ * place yet.
++ */
++static struct bank_choice
++get_bank_choice(struct ra_ctx *ctx, struct ra_file *file,
++                struct ir3_register *reg, unsigned offset, unsigned alignment)
++{
++   struct bank_choice choice = {.alignment = alignment};
++
++   if (!ctx->bank_users || file == &ctx->shared)
++      return choice;
++
++   for (unsigned i = 0; i < 2; i++) {
++      /* Only the parity counts. Stay clear of the registers of the file, so
++       * that this isn't taken for the same register as another source.
++       */
++      physreg_t physreg = 2 * RA_MAX_FILE_SIZE + i * alignment + offset;
++
++      if (reg->merge_set && reg->merge_set->preferred_reg == (physreg_t)~0) {
++         for (unsigned j = 0; j < reg->merge_set->regs_count; j++) {
++            choice.cost[i] += bank_cost_of_def(ctx, reg->merge_set->regs[j],
++                                               reg, physreg);
++         }
++      } else {
++         choice.cost[i] = bank_cost_of_def(ctx, reg, reg, physreg);
++      }
++   }
++
++   return choice;
++}
++
++static bool
++is_slower_bank(const struct bank_choice *choice, physreg_t physreg)
++{
++   unsigned odd = (physreg / choice->alignment) & 1;
++   return choice->cost[odd] > choice->cost[!odd];
++}
++
+ /* Try to find free space for a register without shuffling anything. This uses
+  * a round-robin algorithm to reduce false dependencies.
+  */
+ static physreg_t
+-find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
+-              struct ir3_register *dst, unsigned file_size, unsigned size,
+-              unsigned alignment)
++find_gap(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *dst,
++         unsigned file_size, unsigned size, unsigned alignment,
++         const struct bank_choice *banks)
+ {
+    /* This can happen if we create a very large merge set. Just bail out in that
+     * case.
+@@ -1338,8 +1480,8 @@ find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
+       start = 0;
+    unsigned candidate = start;
+    do {
+-      bool is_available = true;
+-      for (unsigned i = 0; i < size; i++) {
++      bool is_available = !banks || !is_slower_bank(banks, candidate);
++      for (unsigned i = 0; is_available && i < size; i++) {
+          if (!BITSET_TEST(available, candidate + i)) {
+             is_available = false;
+             break;
+@@ -1364,9 +1506,25 @@ find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
+    return (physreg_t)~0;
+ }
+ 
++/* Look in the better bank first, if there is one. */
++static physreg_t
++find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
++              struct ir3_register *dst, unsigned file_size, unsigned size,
++              unsigned alignment, const struct bank_choice *banks)
++{
++   if (banks->cost[0] != banks->cost[1]) {
++      physreg_t physreg =
++         find_gap(ctx, file, dst, file_size, size, alignment, banks);
++      if (physreg != (physreg_t)~0)
++         return physreg;
++   }
++
++   return find_gap(ctx, file, dst, file_size, size, alignment, NULL);
++}
++
+ static physreg_t
+ try_allocate_src(struct ra_ctx *ctx, struct ra_file *file,
+-                 struct ir3_register *reg)
++                 struct ir3_register *reg, const struct bank_choice *banks)
+ {
+    unsigned file_size = reg_file_size(file, reg);
+    unsigned size = reg_size(reg);
+@@ -1379,6 +1537,7 @@ try_allocate_src(struct ra_ctx *ctx, struct ra_file *file,
+          physreg_t src_physreg = ra_interval_get_physreg(src_interval);
+          if (src_physreg % reg_elem_size(reg) == 0 &&
+              src_physreg + size <= file_size &&
++             !is_slower_bank(banks, src_physreg) &&
+              get_reg_specified(ctx, file, reg, src_physreg, false))
+             return src_physreg;
+       }
+@@ -1502,6 +1661,9 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+       ir3_ra_handle_unavailable_merge_set(reg);
+    }
+ 
++   struct bank_choice banks =
++      get_bank_choice(ctx, file, reg, 0, reg_elem_size(reg));
++
+    /* For repeated instructions whose merge set is unique (i.e., only used for
+     * these repeated instructions), try to first allocate one of their sources
+     * (for the same reason as for ALU/SFU instructions explained below). This
+@@ -1509,7 +1671,7 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+     * when the one from a source could be reused.
+     */
+    if (ir3_instr_is_rpt(reg->instr) && rpt_has_unique_merge_set(reg->instr)) {
+-      physreg_t src_reg = try_allocate_src(ctx, file, reg);
++      physreg_t src_reg = try_allocate_src(ctx, file, reg, &banks);
+       if (src_reg != (physreg_t)~0)
+          return src_reg;
+    }
+@@ -1521,9 +1683,12 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+    unsigned size = reg_size(reg);
+    if (reg->merge_set && reg->merge_set->preferred_reg == (physreg_t)~0 &&
+        size < reg->merge_set->size) {
++      struct bank_choice set_banks =
++         get_bank_choice(ctx, file, reg, reg->merge_set_offset,
++                         reg->merge_set->alignment);
+       physreg_t best_reg = find_best_gap(ctx, file, reg, file_size,
+                                          reg->merge_set->size,
+-                                         reg->merge_set->alignment);
++                                         reg->merge_set->alignment, &set_banks);
+       if (best_reg != (physreg_t)~0u) {
+          best_reg += reg->merge_set_offset;
+          return best_reg;
+@@ -1536,13 +1701,13 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+     * SFU instructions:
+     */
+    if (is_sfu(reg->instr) || is_alu(reg->instr)) {
+-      physreg_t src_reg = try_allocate_src(ctx, file, reg);
++      physreg_t src_reg = try_allocate_src(ctx, file, reg, &banks);
+       if (src_reg != (physreg_t)~0)
+          return src_reg;
+    }
+ 
+-   physreg_t best_reg =
+-      find_best_gap(ctx, file, reg, file_size, size, reg_elem_size(reg));
++   physreg_t best_reg = find_best_gap(ctx, file, reg, file_size, size,
++                                      reg_elem_size(reg), &banks);
+    if (best_reg != (physreg_t)~0u) {
+       return best_reg;
+    }
+@@ -2925,6 +3090,8 @@ ir3_ra(struct ir3_shader_variant *v)
+ 
+    ctx->shared.size = RA_SHARED_SIZE;
+ 
++   collect_bank_users(ctx, v->ir);
++
+    ctx->full.start = ctx->half.start = ctx->shared.start = 0;
+ 
+    foreach_block (block, &v->ir->block_list)
+diff --git a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
+--- a/src/freedreno/ir3/meson.build
++++ b/src/freedreno/ir3/meson.build
+@@ -73,6 +73,8 @@ libfreedreno_ir3_files = files(
+   'ir3_array_to_ssa.c',
+   'ir3_assembler.c',
+   'ir3_assembler.h',
++  'ir3_bank.c',
++  'ir3_bank.h',
+   'ir3_compiler_nir.c',
+   'ir3_compiler.c',
+   'ir3_compiler.h',

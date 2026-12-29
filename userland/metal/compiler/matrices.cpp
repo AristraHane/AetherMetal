@@ -1,9 +1,10 @@
 // Copyright (c) 2026 @hane.fly
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Matrices that a simdgroup holds together, 8 x 8 numbers among 32 threads: a thread has two neighbours of a row. Bits 4, 2 and 1 of its
-// lane say which row, bits 3 and 0 which of the row's four pairs. Functions rely on that, for they may work on a thread's own two numbers:
+// Matrices that a simdgroup holds together, 8 x 8 numbers among 32 threads: a thread has two neighbours of a row, which ones is said in
+// products.h. Functions rely on that, for they may work on a thread's own two numbers:
 // LLVM's type for a matrix is <64 x float>, whose first two lanes they are. Translator::type has only those two.
 #include "builtins.h"
+#include "products.h"
 
 #include <array>
 
@@ -17,10 +18,6 @@ struct Matrix {
     nir_def *lane = nir_load_subgroup_invocation(b);
     nir_def *row = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, lane, 2), 4), nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 3));
     nir_def *pair = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, lane, 2), 2), nir_iand_imm(b, lane, 1));
-
-    // The bits of a lane that hold a row or a pair.
-    static constexpr unsigned laneOfRow(unsigned row) { return (row & 4) << 2 | (row & 3) << 1; }
-    static constexpr unsigned laneOfPair(unsigned pair) { return (pair & 2) << 2 | (pair & 1); }
 
     static llvm::Type *number(const llvm::Value *matrix) { return cast<llvm::VectorType>(matrix->getType())->getElementType(); }
 
@@ -72,37 +69,12 @@ struct Matrix {
         return {nir_vec(b, numbers, 2)};
     }
 
-    // A thread's numbers are the sum of a[row][k] * b[k][column] over k. Changing one bit of k changes one of the lane, whatever the lane, so
-    // the threads exchange both factors by exclusive ors, with k = row ^ j for the j-th of the second.
     Value multiplyAdd() const {
         auto *type = number(&c.call);
-        auto wide = [&](unsigned i) { return convertFloat(b, c.def(i), number(c.operand(i)), type); };
         if (type->isBFloatTy()) c.refuse("is not supported for bfloat");
-        nir_def *x = wide(0), *y = wide(1), *sum = wide(2), *pairs[4];
-        // Pair shuffles exchange only columns of the same row. In half precision,
-        // put the two columns in use order once and exchange the whole 32-bit word.
-        const bool packed = x->bit_size == 16;
-        if (packed) {
-            auto *reverse = nir_vec2(b, nir_channel(b, x, 1), nir_channel(b, x, 0));
-            x = nir_pack_32_2x16(b, nir_bcsel(b, nir_test_mask(b, row, 1), reverse, x));
-        }
-        for (unsigned i = 0; i < 4; ++i) pairs[i] = i ? nir_shuffle_xor(b, x, nir_imm_int(b, laneOfPair(i))) : x;        // the columns of pair ^ i
-        nir_def *from = nir_ixor(b, pair, nir_ushr_imm(b, row, 1));
-        for (unsigned bit = 1; bit < 4; bit <<= 1) {
-            nir_def *swapped = nir_test_mask(b, from, bit), *was[4];
-            std::copy(pairs, pairs + 4, was);
-            for (unsigned i = 0; i < 4; ++i) pairs[i] = nir_bcsel(b, swapped, was[i ^ bit], was[i]);
-        }
-        if (packed)
-            for (auto &item : pairs) item = nir_unpack_32_2x16(b, item);
-        nir_def *odd = packed ? nullptr : nir_test_mask(b, row, 1);
-        for (unsigned j = 0; j < 8; ++j) {
-            nir_def *factor = packed ? nir_channel(b, pairs[j >> 1], j & 1) :
-                              nir_bcsel(b, odd, nir_channel(b, pairs[j >> 1], ~j & 1), nir_channel(b, pairs[j >> 1], j & 1));
-            nir_def *other = j ? nir_shuffle_xor(b, y, nir_imm_int(b, laneOfRow(j))) : y;
-            sum = nir_fadd(b, nir_fmul(b, nir_replicate(b, factor, 2), other), sum);
-        }
-        return {sum};
+        auto wide = [&](unsigned i) { return convertFloat(b, c.def(i), number(c.operand(i)), type); };
+        nir_def *x = wide(0), *y = wide(1);
+        return {matrixProduct(b, x, y, wide(2))};
     }
 };
 

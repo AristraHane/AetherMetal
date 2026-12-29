@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "compiler.h"
+#include "loops.h"
 #include "machine_code.h"
 
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -44,7 +45,12 @@ std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<cons
     if (key.codedTextures && key.stage == shader::Stage::Vertex) return "Textures of video or BGR10_XR are not supported in vertex functions";
     if (entry.patchVertices != key.tessellation.vertices) return "The function is not made for the pipeline's patches";
 
+    bool asks = false;
+    const uint32_t settled = settleSize(entry, key, asks);
+    spreadLoops(**module);
     auto [stages, raster, stage] = Translator(entry, **module, key, state->generator.options()).run();
+    stage.assumes |= settled;
+    stage.asksSize = asks;
     std::vector<uint8_t> code;
     state->generator.generate(std::move(stages), key, entry.maxTotalThreads, stage, code);
     if (!raster.empty()) {

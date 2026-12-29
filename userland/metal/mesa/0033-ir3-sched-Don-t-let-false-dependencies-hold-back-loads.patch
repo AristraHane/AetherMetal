@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Mon, 28 Dec 2026 13:40:00 -0500
+Subject: [PATCH] ir3/sched: Don't let false dependencies hold back loads
+
+A false dependency only orders two instructions, the result isn't read. The
+scheduler took it for a source all the same: a store, or a load, that comes
+after another load counted as waiting for that one's (sy) or (ss), and was
+put off or charged with a sync that legalize never emits. ir3_delayslots()
+leaves false dependencies out already; do so in sched_check_src_cond() too.
+
+Besides, two loads don't conflict, but add_barrier_deps() stopped at the first
+instruction of the same barrier class and depended on it, which put all loads
+of a block in a chain. Loads could be neither reordered nor grouped, however
+independent their addresses were.
+
+Stopping the walk is right only if the instruction where it ends is ordered
+after everything before it that the current one conflicts with, because the
+rest then follows by transitivity:
+
+- An instruction of the same class has the same conflicts, as depends_on()
+  asks the later one for its class only. If the two conflict, as stores and
+  barriers do, the dependency on it is enough. If they don't, as with loads,
+  its dependencies are taken over instead. That is exact, and keeps their
+  number down where every load would otherwise depend on all earlier stores.
+
+- What conflicts with a read conflicts with a write of the same kind too, so a
+  load can stop at a store it depends on, and anything but a write of constants
+  can stop at a full barrier.
+
+- Accesses to arrays don't conflict if the arrays differ, so the class alone
+  says nothing there. Up to now "read a; write b; read b; write a" lost the
+  order of its ends, and accesses to different arrays were chained for nothing.
+
+Every pair is met on the way back from the later one, so walking forward from
+each instruction as well only found the same dependencies twice. Drop it.
+
+The chain did keep one order that is needed: that of atomic loads of the same
+location, and of volatile loads, such as the two halves of the clock that
+lower_shader_clock() reads. Let these conflict with other loads.
+
+Over a set of 5098 shaders for Adreno 840 the estimated (sy) stalls go down by
+8%, the (ss) stalls by 12% and nops by 2.5%. The loads that now overlap need
+9% more full registers, which costs 3% of max_waves.
+---
+diff --git a/src/freedreno/ir3/ir3_a4xx.c b/src/freedreno/ir3/ir3_a4xx.c
+--- a/src/freedreno/ir3/ir3_a4xx.c
++++ b/src/freedreno/ir3/ir3_a4xx.c
+@@ -72,6 +72,8 @@ emit_intrinsic_load_ssbo(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+    ldgb->cat6.type = TYPE_U32;
+    ldgb->barrier_class = IR3_BARRIER_BUFFER_R;
+    ldgb->barrier_conflict = IR3_BARRIER_BUFFER_W;
++   if (ir3_is_ordered_load(intr))
++      ldgb->barrier_conflict |= IR3_BARRIER_BUFFER_R;
+ 
+    ir3_split_dest(b, dst, ldgb, 0, intr->num_components);
+ }
+@@ -294,6 +296,8 @@ emit_intrinsic_load_image(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+    ldib->cat6.typed = true;
+    ldib->barrier_class = IR3_BARRIER_IMAGE_R;
+    ldib->barrier_conflict = IR3_BARRIER_IMAGE_W;
++   if (ir3_is_ordered_load(intr))
++      ldib->barrier_conflict |= IR3_BARRIER_IMAGE_R;
+ 
+    ir3_split_dest(b, dst, ldib, 0, intr->num_components);
+ }
+@@ -474,6 +478,8 @@ emit_intrinsic_load_global(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+ 
+    load->barrier_class = IR3_BARRIER_BUFFER_R;
+    load->barrier_conflict = IR3_BARRIER_BUFFER_W;
++   if (ir3_is_ordered_load(intr))
++      load->barrier_conflict |= IR3_BARRIER_BUFFER_R;
+ 
+    ir3_split_dest(b, dst, load, 0, dest_components);
+ }
+diff --git a/src/freedreno/ir3/ir3_a6xx.c b/src/freedreno/ir3/ir3_a6xx.c
+--- a/src/freedreno/ir3/ir3_a6xx.c
++++ b/src/freedreno/ir3/ir3_a6xx.c
+@@ -70,6 +70,8 @@ emit_load_uav(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+    }
+    ldib->barrier_class = IR3_BARRIER_BUFFER_R;
+    ldib->barrier_conflict = IR3_BARRIER_BUFFER_W;
++   if (ir3_is_ordered_load(intr))
++      ldib->barrier_conflict |= IR3_BARRIER_BUFFER_R;
+ 
+    if (imm_offset_val) {
+       assert(ctx->compiler->info->props.has_ssbo_imm_offsets);
+@@ -306,6 +308,8 @@ emit_intrinsic_load_image(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+    ldib->cat6.typed = true;
+    ldib->barrier_class = IR3_BARRIER_IMAGE_R;
+    ldib->barrier_conflict = IR3_BARRIER_IMAGE_W;
++   if (ir3_is_ordered_load(intr))
++      ldib->barrier_conflict |= IR3_BARRIER_IMAGE_R;
+    ir3_handle_bindless_cat6(ldib, intr->src[0]);
+    ir3_handle_nonuniform(ldib, intr);
+ 
+@@ -458,6 +462,8 @@ emit_intrinsic_load_global(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+ 
+    load->barrier_class = IR3_BARRIER_BUFFER_R;
+    load->barrier_conflict = IR3_BARRIER_BUFFER_W;
++   if (ir3_is_ordered_load(intr))
++      load->barrier_conflict |= IR3_BARRIER_BUFFER_R;
+ 
+    ir3_split_dest(b, dst, load, 0, dest_components);
+ }
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -1384,6 +1384,8 @@ emit_intrinsic_load_shared(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+ 
+    ldl->barrier_class = IR3_BARRIER_SHARED_R;
+    ldl->barrier_conflict = IR3_BARRIER_SHARED_W;
++   if (ir3_is_ordered_load(intr))
++      ldl->barrier_conflict |= IR3_BARRIER_SHARED_R;
+ 
+    ir3_split_dest(b, dst, ldl, 0, intr->num_components);
+ }
+diff --git a/src/freedreno/ir3/ir3_context.h b/src/freedreno/ir3/ir3_context.h
+--- a/src/freedreno/ir3/ir3_context.h
++++ b/src/freedreno/ir3/ir3_context.h
+@@ -171,6 +171,14 @@ struct ir3_context_funcs {
+       struct ir3_context *ctx, nir_intrinsic_instr *intr);
+ };
+ 
++/* Loads of the same location that must not overtake each other. */
++static inline bool
++ir3_is_ordered_load(const nir_intrinsic_instr *intr)
++{
++   return nir_intrinsic_has_access(intr) &&
++          (nir_intrinsic_access(intr) & (ACCESS_ATOMIC | ACCESS_VOLATILE));
++}
++
+ extern const struct ir3_context_funcs ir3_a4xx_funcs;
+ extern const struct ir3_context_funcs ir3_a6xx_funcs;
+ 
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -189,7 +189,13 @@ sched_check_src_cond(struct ir3_instruction *instr,
+                                   struct ir3_sched_ctx *),
+                      struct ir3_sched_ctx *ctx)
+ {
+-   foreach_ssa_src (src, instr) {
++   foreach_ssa_src_n (src, n, instr) {
++      /* A false dependency only orders the two instructions, the result
++       * isn't read, so there is nothing to wait for.
++       */
++      if (__is_false_dep(instr, n))
++         continue;
++
+       /* meta:split/collect aren't real instructions, the thing that
+        * we actually care about is *their* srcs
+        */
+@@ -1452,15 +1458,53 @@ depends_on(struct ir3_instruction *instr, struct ir3_instruction *prior)
+    return false;
+ }
+ 
++/* Do instr and prior depend on the same earlier instructions? depends_on() asks
++ * the later instruction for its class only, except that arrays are told apart
++ * by their id as well.
++ */
++static bool
++same_deps(struct ir3_instruction *instr, struct ir3_instruction *prior)
++{
++   return instr->barrier_class == prior->barrier_class &&
++          (instr->barrier_class &
++           ~(IR3_BARRIER_ARRAY_R | IR3_BARRIER_ARRAY_W));
++}
++
++/* Given that instr depends on prior, does prior depend on everything before it
++ * that instr depends on? What conflicts with a read also conflicts with a write
++ * of the same kind, so a write covers both.
++ */
++static bool
++covers_deps(struct ir3_instruction *instr, struct ir3_instruction *prior)
++{
++   const unsigned reads = IR3_BARRIER_SHARED_R | IR3_BARRIER_IMAGE_R |
++                          IR3_BARRIER_BUFFER_R | IR3_BARRIER_ARRAY_R |
++                          IR3_BARRIER_PRIVATE_R;
++   STATIC_ASSERT(IR3_BARRIER_SHARED_W == IR3_BARRIER_SHARED_R << 1);
++   STATIC_ASSERT(IR3_BARRIER_IMAGE_W == IR3_BARRIER_IMAGE_R << 1);
++   STATIC_ASSERT(IR3_BARRIER_BUFFER_W == IR3_BARRIER_BUFFER_R << 1);
++   STATIC_ASSERT(IR3_BARRIER_ARRAY_W == IR3_BARRIER_ARRAY_R << 1);
++   STATIC_ASSERT(IR3_BARRIER_PRIVATE_W == IR3_BARRIER_PRIVATE_R << 1);
++
++   unsigned need = instr->barrier_class;
++
++   /* A full barrier waits for all but stc, which has a conflict but no class. */
++   if (prior->barrier_class & IR3_BARRIER_EVERYTHING)
++      return !(need & IR3_BARRIER_CONST_W);
++
++   need = (need & ~reads) | ((need & reads) << 1);
++   return (prior->barrier_class & need) == need;
++}
++
++/* Add dependencies on previous instructions that must be scheduled prior to
++ * the current instruction. They have got theirs already, so we can stop at one
++ * that is ordered after everything else we depend on.
++ */
+ static void
+ add_barrier_deps(struct ir3_block *block, struct ir3_instruction *instr)
+ {
+    struct list_head *prev = instr->node.prev;
+-   struct list_head *next = instr->node.next;
+ 
+-   /* add dependencies on previous instructions that must be scheduled
+-    * prior to the current instruction
+-    */
+    while (prev != &block->instr_list) {
+       struct ir3_instruction *pi =
+          list_entry(prev, struct ir3_instruction, node);
+@@ -1470,34 +1514,24 @@ add_barrier_deps(struct ir3_block *block, struct ir3_instruction *instr)
+       if (is_meta(pi))
+          continue;
+ 
+-      if (instr->barrier_class == pi->barrier_class) {
+-         ir3_instr_add_dep(instr, pi);
+-         break;
+-      }
+-
+-      if (depends_on(instr, pi))
++      bool dep = depends_on(instr, pi);
++      if (dep)
+          ir3_instr_add_dep(instr, pi);
+-   }
+ 
+-   /* add dependencies on this instruction to following instructions
+-    * that must be scheduled after the current instruction:
+-    */
+-   while (next != &block->instr_list) {
+-      struct ir3_instruction *ni =
+-         list_entry(next, struct ir3_instruction, node);
+-
+-      next = next->next;
+-
+-      if (is_meta(ni))
+-         continue;
+-
+-      if (instr->barrier_class == ni->barrier_class) {
+-         ir3_instr_add_dep(ni, instr);
++      if (same_deps(instr, pi)) {
++         /* Two reads don't depend on each other. Chaining them would keep the
++          * scheduler from choosing among them, so take over what the previous
++          * one waits for instead.
++          */
++         for (unsigned i = 0; !dep && i < pi->deps_count; i++) {
++            if (pi->deps[i] && depends_on(instr, pi->deps[i]))
++               ir3_instr_add_dep(instr, pi->deps[i]);
++         }
+          break;
+       }
+ 
+-      if (depends_on(ni, instr))
+-         ir3_instr_add_dep(ni, instr);
++      if (dep && covers_deps(instr, pi))
++         break;
+    }
+ }
+ 

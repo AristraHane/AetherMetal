@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] tu: Tune render and workgroup layout for gen8
+
+Keep transient color attachments in GMEM when possible, and avoid
+tiled replay for stored depth-only passes. Retain all correctness
+restrictions and explicit overrides. Group adjacent rows of suitable
+two-dimensional sampling dispatches without changing local IDs.
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1573,6 +1573,73 @@
+       cmd->state.rp.force_render_mode_reason =
+          "Too many tiles and HW binning is not possible";
+       return true;
++   }
++
++   /* Keep all the GMEM exclusions and explicit debug overrides above.
++    * An attachment that lives only in this pass can avoid a round trip to
++    * system memory. Count actual bound transient color images, not holes,
++    * resolves, or slots that must be loaded or stored.
++    */
++   if (cmd->device->physical_device->info->chip == A8XX) {
++      const struct tu_render_pass *pass = cmd->state.pass;
++      unsigned transient_colors = 0;
++      if (pass->subpass_count == 1 && pass->num_views <= 1 &&
++          cmd->state.framebuffer->layers == 1 && !pass->has_fdm) {
++         const struct tu_subpass *subpass = &pass->subpasses[0];
++         for (unsigned i = 0; i < subpass->color_count; ++i) {
++            unsigned index = subpass->color_attachments[i].attachment;
++            if (index >= pass->attachment_count)
++               continue;
++            const struct tu_render_pass_attachment *att = &pass->attachments[index];
++            const struct tu_image_view *view = cmd->state.attachments[index];
++            if (view && att->gmem && !att->load && !att->store &&
++                !att->will_be_resolved && att->samples == VK_SAMPLE_COUNT_1_BIT &&
++                (view->image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
++               ++transient_colors;
++         }
++      }
++      if (transient_colors >= 2) {
++         cmd->state.rp.force_render_mode_reason = "Transient colors in GMEM";
++         return false;
++      }
++      /* Replaying a depth prepass across many tiles repeats vertex
++       * work. A lone fullscreen draw with no input attachment has
++       * little intermediate color traffic for GMEM to hide.
++       */
++      if (pass->subpass_count == 1 && pass->num_views <= 1 &&
++          cmd->state.framebuffer->layers == 1 && !pass->has_fdm &&
++          !pass->has_msrtss && !cmd->state.rp.sysmem_single_prim_mode &&
++          pass->attachment_count && !transient_colors) {
++         const struct tu_subpass *subpass = &pass->subpasses[0];
++         bool single_sample = true;
++         for (unsigned i = 0; i < pass->attachment_count; ++i) {
++            const struct tu_render_pass_attachment *att = &pass->attachments[i];
++            single_sample &= att->samples == VK_SAMPLE_COUNT_1_BIT;
++         }
++         bool depth_only = !subpass->color_count && pass->attachment_count == 1 &&
++                           pass->attachments[0].store;
++         bool single_draw = subpass->color_count && cmd->state.rp.drawcall_count == 1 &&
++                            cmd->state.framebuffer->width >= 512 &&
++                            cmd->state.framebuffer->height >= 512;
++         /* Dynamic rendering reserves an input slot per attachment and
++          * a resolve slot per color, including unused slots. Look for
++          * actual resolves and reads rather than the size of the arrays.
++          */
++         bool local_read = subpass->input_count && pass != &cmd->dynamic_pass;
++         local_read |= cmd->state.rp.input_attachment_read_barrier ||
++                       cmd->state.rp.read_only_input_attachments ||
++                       cmd->state.rp.last_draw_ordered;
++         bool resolve = false;
++         for (unsigned i = 0; i < pass->attachment_count; ++i)
++            resolve |= pass->attachments[i].will_be_resolved;
++         if ((depth_only || single_draw) && single_sample && !local_read &&
++             !resolve && !subpass->unresolve_count &&
++             !subpass->feedback_loop_color && !subpass->feedback_loop_ds) {
++            cmd->state.rp.force_render_mode_reason =
++               depth_only ? "Stored depth only" : "Single draw without inputs";
++            return true;
++         }
++      }
+    }
+ 
+    tu_autotune::render_mode optimal_mode =
+@@ -10453,6 +10520,16 @@
+    enum a6xx_threadsize thrsz_cs = dev->physical_device->info->props.supports_double_threadsize ? thrsz : THREAD128;
+    bool z_column_order = ir3_cs_z_column_order(v, local_size, num_groups);
+    unsigned tile_height = ir3_cs_wg_tile_height(local_size[1], z_column_order);
++   /* Only group issue order changes. Keep the wave layout, local IDs, group
++    * dimensions, and all image coordinates intact. Unknown/partial grids,
++    * fairness, barriers, and 3D writes retain the standard IR3 heuristic.
++    */
++   if (CHIP == A8XX && num_groups && num_groups[0] >= 4 && num_groups[1] >= 16 &&
++       num_groups[2] == 1 && local_size[1] >= 2 && local_size[2] == 1 &&
++       z_column_order && v->bindless_tex && v->bindless_samp && !v->has_barrier &&
++       !v->cs.round_robin_mode && !v->cs.force_linear_dispatch && !v->cs.writes_3d_image) {
++      tile_height = 16;
++   }
+    return SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0), .threadsize = thrsz_cs,
+                          .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = 4, .wgtileheight = tile_height);
+ }

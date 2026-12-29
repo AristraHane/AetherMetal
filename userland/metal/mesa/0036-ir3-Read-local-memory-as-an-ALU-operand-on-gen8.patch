@@ -1,0 +1,806 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Mon, 28 Dec 2026 16:20:00 -0500
+Subject: [PATCH] ir3: Read local memory as an ALU operand on gen8
+
+With bit 8 of SP_CS_CNTL_1 set, r<a0.x + n - 512> is word a0.x + n of the first
+16 KB of local memory, and hr<...> a half-word. A load by ldl brings 190 words
+per clock on Adreno 840, a multiply-add that takes its operand in place 1300, as
+long as the whole wave reads the same address.
+
+Give such loads a move from the operand beside them and let the instructions
+that use the value take it from there, unless the block has so much else to do
+that the ldl, which runs beside the ALU, costs nothing.
+
+Such a read counts as a use of local memory for (eolm), or the workgroup would
+give its memory away too early.
+
+Sums of products with one factor in local memory run 7.3 times as fast, with
+half precision 7.5 times.
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -72,7 +72,8 @@
+                  struct ir3_instruction *instr, struct ir3_register *reg,
+                  struct ir3_info *info)
+ {
+-   if (reg->flags & (IR3_REG_IMMED | IR3_REG_CONST)) {
++   if ((reg->flags & (IR3_REG_IMMED | IR3_REG_CONST)) ||
++       ir3_reg_is_local(reg)) {
+       /* nothing to do */
+       return;
+    }
+@@ -1847,10 +1848,17 @@
+             }
+             if ((flags & IR3_REG_IMMED) && reg->flags & (IR3_REG_IMMED))
+                return false;
++            /* Beside local memory a constant reads something else. */
++            if ((flags & (IR3_REG_CONST | IR3_REG_SHARED)) &&
++                ir3_reg_is_local(reg))
++               return false;
+          }
+       }
+       break;
+    case 3:
++      if ((flags & IR3_REG_SHARED) && ir3_reg_is_local(instr->srcs[0]))
++         return false;
++
+       valid_flags = ir3_cat3_absneg(compiler, instr->opc, n) | IR3_REG_RELATIV |
+                     IR3_REG_SHARED;
+ 
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -671,6 +671,11 @@
+     */
+    DECLARE_ARRAY(struct ir3_instruction *, a0_users);
+ 
++   /* Values loaded from local memory, each followed by the move that reads the
++    * same word as an operand, see ir3_local.c.
++    */
++   DECLARE_ARRAY(struct ir3_instruction *, local_loads);
++
+    /* same for a1.x: */
+    DECLARE_ARRAY(struct ir3_instruction *, a1_users);
+ 
+@@ -1671,9 +1676,20 @@
+    return util_last_bit(instr->dsts[0]->wrmask);
+ }
+ 
++/* Whether a source is local memory rather than a register, see ir3_local.c. */
+ static inline bool
++ir3_reg_is_local(const struct ir3_register *reg)
++{
++   return (reg->flags & (IR3_REG_RELATIV | IR3_REG_CONST | IR3_REG_ARRAY)) ==
++             IR3_REG_RELATIV &&
++          reg->size == 0;
++}
++
++static inline bool
+ is_reg_gpr(const struct ir3_register *reg)
+ {
++   if (ir3_reg_is_local(reg))
++      return false;
+    if (reg->flags &
+        (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_PREDICATE | IR3_REG_RT)) {
+       return false;
+@@ -2312,6 +2328,7 @@
+ 
+ /* common subexpression elimination: */
+ bool ir3_cse(struct ir3 *ir);
++bool ir3_local_operands(struct ir3 *ir, struct ir3_shader_variant *so);
+ 
+ /* Make arrays SSA */
+ bool ir3_array_to_ssa(struct ir3 *ir);
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -2973,6 +2973,8 @@
+       break;
+    case nir_intrinsic_load_shared:
+       emit_intrinsic_load_shared(ctx, intr, dst);
++      if (intr->instr.pass_flags)
++         ir3_emit_local_operands(ctx, intr, dst);
+       break;
+    case nir_intrinsic_store_shared:
+       emit_intrinsic_store_shared(ctx, intr);
+@@ -4526,6 +4528,8 @@
+       ctx->addr0_ht[i] = NULL;
+    }
+ 
++   ctx->local_address_count = 0;
++
+    nir_foreach_instr (instr, nblock) {
+       ctx->cur_instr = instr;
+       emit_instr(ctx, instr);
+@@ -5053,6 +5057,7 @@
+ {
+    nir_metadata_require(impl, nir_metadata_block_index);
+ 
++   ir3_find_local_operands(ctx, impl);
+    emit_cf_list(ctx, &impl->body);
+    emit_block(ctx, impl->end_block);
+ 
+@@ -6137,6 +6142,8 @@
+    }
+ 
+    IR3_PASS(ir, ir3_array_to_ssa);
++   if (ir->local_loads_count)
++      IR3_PASS(ir, ir3_local_operands, so);
+ 
+    ir3_calc_reconvergence(so);
+ 
+diff --git a/src/freedreno/ir3/ir3_context.h b/src/freedreno/ir3/ir3_context.h
+--- a/src/freedreno/ir3/ir3_context.h
++++ b/src/freedreno/ir3/ir3_context.h
+@@ -110,6 +110,14 @@
+     */
+    struct hash_table *addr0_ht[8];
+ 
++   /* The same for local memory, see ir3_local.c. */
++   struct {
++      nir_def *offset;
++      unsigned base, shift;
++      struct ir3_instruction *address;
++   } local_address[16];
++   unsigned local_address_count;
++
+    struct hash_table *sel_cond_conversions;
+    struct hash_table *predicate_conversions;
+ 
+@@ -239,6 +247,9 @@
+          ir3_context_error((ctx), "failed assert: " #cond "\n");               \
+    } while (0)
+ 
++void ir3_find_local_operands(struct ir3_context *ctx, nir_function_impl *impl);
++void ir3_emit_local_operands(struct ir3_context *ctx, nir_intrinsic_instr *intr,
++                             struct ir3_instruction **dst);
+ struct ir3_instruction *ir3_get_addr0(struct ir3_context *ctx,
+                                       struct ir3_instruction *src, int align);
+ struct ir3_instruction *ir3_get_predicate(struct ir3_context *ctx,
+diff --git a/src/freedreno/ir3/ir3_cse.c b/src/freedreno/ir3/ir3_cse.c
+--- a/src/freedreno/ir3/ir3_cse.c
++++ b/src/freedreno/ir3/ir3_cse.c
+@@ -113,6 +113,12 @@
+    if (reg_num(instr->dsts[0]) == REG_A0)
+       return true;
+ 
++   /* Local memory may have changed in between. */
++   foreach_src (src, (struct ir3_instruction *)instr) {
++      if (ir3_reg_is_local(src))
++         return false;
++   }
++
+    if (!is_dest_gpr(instr->dsts[0]) || (instr->dsts[0]->flags & IR3_REG_ARRAY))
+       return false;
+ 
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -2147,6 +2147,14 @@
+ static bool
+ needs_eolm(struct ir3_instruction *instr)
+ {
++   /* Without arrays, relative registers are words of local memory, see
++    * ir3_find_local_operands(). With arrays this is merely later than needed.
++    */
++   foreach_src (src, instr) {
++      if ((src->flags & IR3_REG_RELATIV) && !(src->flags & IR3_REG_CONST))
++         return true;
++   }
++
+    switch (instr->opc) {
+    case OPC_STL:
+    case OPC_LDL:
+diff --git a/src/freedreno/ir3/ir3_local.c b/src/freedreno/ir3/ir3_local.c
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/ir3/ir3_local.c
+@@ -0,0 +1,552 @@
++/*
++ * Copyright (c) 2026 @hane.fly
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "ir3.h"
++#include "ir3_context.h"
++
++/* On a8xx the ALU can take an operand straight from local memory: with bit 8
++ * of SP_CS_CNTL_1 set, r<a0.x + n - 512> names word a0.x + n of local memory
++ * and hr<a0.x + n - 512> half-word a0.x + n, for n from 0 to 255. Measured on
++ * Adreno 840, with a different word for each instruction:
++ *
++ *    ldl, then mad:                      190 words per clock
++ *    operand, one address per wave:     1302
++ *    operand, two addresses in a wave:   324
++ *    operand, many addresses in a wave:   22
++ *
++ * So loads whose address is the same for the whole wave get a move from such an
++ * operand beside them, which ir3_local_operands() puts into the instructions
++ * that use the value. It can be source 1 of cat3, either source of cat2 if the
++ * other one isn't a constant, and the source of cat1.
++ *
++ * That goes for the first 16 KB; further up the ALU reads something else.
++ *
++ * Local memory instructions run on their own, so a store has to be followed by
++ * a barrier before the ALU may look.
++ */
++
++static bool
++writes_local(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++   case nir_intrinsic_store_shared:
++   case nir_intrinsic_store_shared_ir3:
++   case nir_intrinsic_shared_atomic:
++   case nir_intrinsic_shared_atomic_swap:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++awaits_local(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   return intr->intrinsic == nir_intrinsic_barrier &&
++          nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP &&
++          (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared);
++}
++
++#define LOCAL_OPERAND_BYTES (16 * 1024)
++
++/* Whether the ALU can reach all that the load may read. */
++static bool
++is_low(nir_shader *s, struct hash_table *ranges, nir_intrinsic_instr *load)
++{
++   if (!s->info.cs.has_variable_shared_mem &&
++       s->info.shared_size <= LOCAL_OPERAND_BYTES)
++      return true;
++
++   uint64_t end = nir_intrinsic_base(load) +
++                  load->num_components * load->def.bit_size / 8u;
++   nir_scalar offset = nir_get_scalar(load->src[0].ssa, 0);
++   return end + nir_unsigned_upper_bound(s, ranges, offset) <=
++          LOCAL_OPERAND_BYTES;
++}
++
++static bool
++is_operand(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   if (intr->intrinsic != nir_intrinsic_load_shared ||
++       nir_src_is_divergent(&intr->src[0]))
++      return false;
++
++   return (intr->def.bit_size == 32 || intr->def.bit_size == 16) &&
++          nir_intrinsic_align(intr) >= intr->def.bit_size / 8;
++}
++
++/* Whether instr takes the low or the high halves of its source. */
++static bool
++takes_half(nir_instr *instr, bool *high)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   *high = alu->op == nir_op_unpack_32_2x16_split_y;
++   return alu->op == nir_op_unpack_32_2x16_split_x || *high ||
++          (alu->op == nir_op_u2u16 && alu->src[0].src.ssa->bit_size == 32);
++}
++
++static bool
++is_shift(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->op != nir_op_ushr || !nir_src_is_const(alu->src[1].src))
++      return false;
++
++   for (unsigned i = 0; i < alu->def.num_components; i++) {
++      if (nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[i]) != 16)
++         return false;
++   }
++   return true;
++}
++
++/* A value that is used again and again is as well off in a register. */
++static bool
++used_once(nir_def *def)
++{
++   unsigned uses = 0;
++
++   nir_foreach_use_including_if (use, def) {
++      uses += nir_src_is_if(use) ? 1 :
++              util_bitcount(nir_src_components_read(use));
++   }
++   return uses <= def->num_components;
++}
++
++static void
++take_halves(nir_builder *b, nir_instr *instr, nir_def **halves, nir_def *load,
++            bool high)
++{
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   nir_def *channels[NIR_MAX_VEC_COMPONENTS];
++
++   b->cursor = nir_before_instr(instr);
++   for (unsigned i = 0; i < alu->def.num_components; i++) {
++      nir_scalar at =
++         nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, i), 0);
++      if (at.def != load)
++         at = nir_scalar_chase_alu_src(at, 0);
++      assert(at.def == load);
++      unsigned half = at.comp * 2 + high;
++      channels[i] = nir_channel(b, halves[half / 4], half % 4);
++   }
++   nir_def_rewrite_uses(&alu->def, nir_vec(b, channels, alu->def.num_components));
++}
++
++/* Neighbouring 16-bit loads were joined into 32-bit ones. That saves nothing
++ * when the ALU reads the half-words where they lie.
++ */
++static bool
++halve(nir_builder *b, nir_intrinsic_instr *load)
++{
++   bool high;
++
++   if (load->def.bit_size != 32 || load->num_components > 4)
++      return false;
++
++   nir_foreach_use_including_if (use, &load->def) {
++      if (nir_src_is_if(use))
++         return false;
++      nir_instr *user = nir_src_use_instr(use);
++      if (takes_half(user, &high)) {
++         if (!used_once(nir_instr_def(user)))
++            return false;
++      } else if (is_shift(user)) {
++         nir_foreach_use_including_if (next, nir_instr_def(user)) {
++            if (nir_src_is_if(next) ||
++                !takes_half(nir_src_use_instr(next), &high) || high ||
++                !used_once(nir_instr_def(nir_src_use_instr(next))))
++               return false;
++         }
++      } else {
++         return false;
++      }
++   }
++
++   nir_def *halves[2] = {NULL, NULL};
++   b->cursor = nir_before_instr(&load->instr);
++   for (unsigned i = 0; i * 2 < load->num_components; i++) {
++      nir_intrinsic_instr *part =
++         nir_intrinsic_instr_create(b->shader, nir_intrinsic_load_shared);
++      part->num_components = MIN2(load->num_components - i * 2, 2) * 2;
++      part->src[0] = nir_src_for_ssa(load->src[0].ssa);
++      nir_intrinsic_copy_const_indices(part, load);
++      nir_intrinsic_set_base(part, nir_intrinsic_base(load) + i * 8);
++      nir_intrinsic_set_align(part, 4, 0);
++      nir_def_init(&part->instr, &part->def, part->num_components, 16);
++      nir_builder_instr_insert(b, &part->instr);
++      part->def.divergent = load->def.divergent;
++      part->instr.pass_flags = 0;
++      halves[i] = &part->def;
++   }
++
++   nir_foreach_use_safe (use, &load->def) {
++      nir_instr *user = nir_src_use_instr(use);
++      if (takes_half(user, &high)) {
++         take_halves(b, user, halves, &load->def, high);
++      } else {
++         nir_foreach_use_safe (next, nir_instr_def(user))
++            take_halves(b, nir_src_use_instr(next), halves, &load->def, true);
++      }
++   }
++   return true;
++}
++
++/* Sets pass_flags of the loads that can be operands. */
++static bool
++flag_operands(struct ir3_context *ctx, nir_function_impl *impl)
++{
++   nir_metadata_require(impl, nir_metadata_block_index);
++   bool *written = rzalloc_array(NULL, bool, impl->num_blocks);
++   struct hash_table *ranges = _mesa_pointer_hash_table_create(written);
++   bool progress, any;
++
++   do {
++      progress = any = false;
++      nir_foreach_block (block, impl) {
++         bool now = false;
++         nir_foreach_pred (pred, block)
++            now |= written[pred->index];
++
++         nir_foreach_instr (instr, block) {
++            instr->pass_flags = 0;
++            if (writes_local(instr))
++               now = true;
++            else if (awaits_local(instr))
++               now = false;
++            else if (!now && is_operand(instr))
++               instr->pass_flags =
++                  is_low(ctx->s, ranges, nir_instr_as_intrinsic(instr));
++            any |= instr->pass_flags;
++         }
++
++         if (now && !written[block->index]) {
++            written[block->index] = true;
++            progress = true;
++         }
++      }
++   } while (progress);
++
++   ralloc_free(written);
++   return any;
++}
++
++void
++ir3_find_local_operands(struct ir3_context *ctx, nir_function_impl *impl)
++{
++   bool wanted = false, arrays = false;
++
++   nir_foreach_block (block, impl) {
++      nir_foreach_instr (instr, block) {
++         instr->pass_flags = 0;
++         wanted |= is_operand(instr);
++         arrays |= instr->type == nir_instr_type_intrinsic &&
++                   nir_instr_as_intrinsic(instr)->intrinsic ==
++                      nir_intrinsic_decl_reg &&
++                   nir_intrinsic_num_array_elems(nir_instr_as_intrinsic(instr));
++      }
++   }
++
++   /* The mode changes what relative registers mean, so don't mix the two. */
++   if (!wanted || arrays || ctx->compiler->gen < 8 ||
++       ctx->so->type != MESA_SHADER_COMPUTE ||
++       !flag_operands(ctx, impl))
++      return;
++
++   nir_builder b = nir_builder_create(impl);
++   bool progress = false;
++   nir_foreach_block (block, impl) {
++      nir_foreach_instr_safe (instr, block) {
++         if (is_operand(instr) && instr->pass_flags)
++            progress |= halve(&b, nir_instr_as_intrinsic(instr));
++      }
++   }
++
++   if (progress) {
++      nir_opt_copy_prop_impl(impl);
++      nir_opt_dce_impl(impl);
++      /* That used pass_flags for itself. */
++      flag_operands(ctx, impl);
++   }
++}
++
++static struct ir3_instruction *
++local_address(struct ir3_context *ctx, nir_src *offset, unsigned base,
++              unsigned shift)
++{
++   struct ir3_builder *b = &ctx->build;
++   bool constant = nir_src_is_const(*offset);
++   nir_def *key = constant ? NULL : offset->ssa;
++
++   for (unsigned i = 0; i < ctx->local_address_count; i++) {
++      if (ctx->local_address[i].offset == key &&
++          ctx->local_address[i].base == base &&
++          ctx->local_address[i].shift == shift)
++         return ctx->local_address[i].address;
++   }
++
++   struct ir3_instruction *address;
++   if (constant) {
++      address = create_immed_typed(b, base >> shift, TYPE_U16);
++   } else {
++      struct ir3_instruction *src = ir3_get_src(ctx, offset)[0];
++      bool shared = src->dsts[0]->flags & IR3_REG_SHARED;
++      if (base) {
++         src = ir3_ADD_U(b, src, 0,
++                         create_immed_typed_shared(b, base, TYPE_U32, shared),
++                         0);
++      }
++      address = ir3_COV(b, src, TYPE_U32, TYPE_U16);
++      address = ir3_SHR_B(b, address, 0,
++                          create_immed_typed_shared(b, shift, TYPE_U16, shared),
++                          0);
++   }
++   address->dsts[0]->flags |= IR3_REG_HALF;
++
++   address = ir3_MOV(b, address, TYPE_S16);
++   address->dsts[0]->num = regid(REG_A0, 0);
++   address->dsts[0]->flags &= ~IR3_REG_SHARED;
++
++   if (ctx->local_address_count < ARRAY_SIZE(ctx->local_address)) {
++      ctx->local_address[ctx->local_address_count].offset = key;
++      ctx->local_address[ctx->local_address_count].base = base;
++      ctx->local_address[ctx->local_address_count].shift = shift;
++      ctx->local_address[ctx->local_address_count++].address = address;
++   }
++
++   return address;
++}
++
++/* Beside the usual load, whose values are in dst. */
++void
++ir3_emit_local_operands(struct ir3_context *ctx, nir_intrinsic_instr *intr,
++                        struct ir3_instruction **dst)
++{
++   bool half = intr->def.bit_size == 16;
++   unsigned shift = half ? 1 : 2;
++   unsigned reach = 256u << shift;
++   unsigned base = nir_intrinsic_base(intr);
++
++   if (nir_src_is_const(intr->src[0]))
++      base += nir_src_as_uint(intr->src[0]);
++
++   for (unsigned i = 0; i < intr->num_components; i++) {
++      unsigned byte = base + (i << shift);
++      struct ir3_instruction *address =
++         local_address(ctx, &intr->src[0], byte / reach * reach, shift);
++      struct ir3_instruction *mov =
++         ir3_build_instr(&ctx->build, OPC_MOV, 1, 1);
++      type_t type = half ? TYPE_U16 : TYPE_U32;
++
++      mov->cat1.src_type = type;
++      mov->cat1.dst_type = type;
++      __ssa_dst(mov)->flags |= COND(half, IR3_REG_HALF);
++      struct ir3_register *src =
++         ir3_src_create(mov, 0, IR3_REG_RELATIV | COND(half, IR3_REG_HALF));
++      src->size = 0;
++      src->array.offset = (int)((byte % reach) >> shift) - 512;
++      ir3_instr_set_address(mov, address);
++      mov->barrier_class = IR3_BARRIER_SHARED_R;
++      mov->barrier_conflict = IR3_BARRIER_SHARED_W;
++      array_insert(ctx->ir, ctx->ir->local_loads, dst[i]);
++      array_insert(ctx->ir, ctx->ir->local_loads, mov);
++   }
++}
++
++static bool
++takes_local(struct ir3_instruction *instr, unsigned n)
++{
++   if (!is_alu(instr) || is_meta(instr) || instr->dsts_count != 1 ||
++       (instr->dsts[0]->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM)) ||
++       instr->address)
++      return false;
++
++   foreach_src (src, instr) {
++      if (src->flags & (IR3_REG_RELATIV | IR3_REG_CONST | IR3_REG_ARRAY |
++                        IR3_REG_SHARED))
++         return false;
++   }
++
++   if (instr->srcs[n]->flags & ~(IR3_REG_SSA | IR3_REG_HALF))
++      return false;
++
++   switch (opc_cat(instr->opc)) {
++   case 1:
++      return instr->opc == OPC_MOV &&
++             !(instr->dsts[0]->flags & (IR3_REG_ARRAY | IR3_REG_RELATIV)) &&
++             reg_num(instr->dsts[0]) != REG_A0;
++   case 2:
++      return true;
++   case 3:
++      return is_mad(instr->opc) && n == 0;
++   default:
++      return false;
++   }
++}
++
++struct load {
++   struct ir3_instruction *mov;
++   unsigned writes, window, uses;
++   bool apart;
++};
++
++/* The operand of instr that source n becomes when it is read in place, or -1. */
++static int
++operand_of(struct ir3_instruction *instr, unsigned n)
++{
++   if (n == 1 && is_mad(instr->opc)) {
++      /* Sources 1 and 2 are the factors. */
++      SWAP(instr->srcs[0], instr->srcs[1]);
++      if (takes_local(instr, 0))
++         return 0;
++      SWAP(instr->srcs[0], instr->srcs[1]);
++      return -1;
++   }
++
++   return takes_local(instr, n) ? (int)n : -1;
++}
++
++static struct load *
++load_of(struct ir3_register *reg)
++{
++   struct ir3_instruction *instr = ssa(reg);
++   return instr ? instr->data : NULL;
++}
++
++/* Lets the ALU read loaded words where they lie. The load itself runs beside
++ * the ALU and costs it next to nothing, but it brings a word in the time of
++ * eight instructions. So blocks that have more to do than that keep their
++ * loads. What is used over and over is left to the load, too, and so is what is
++ * still wanted after the next address was set: there is one address register,
++ * and changing it takes as long as six instructions.
++ *
++ * Has to run while the instructions still stand in the order of the source.
++ */
++bool
++ir3_local_operands(struct ir3 *ir, struct ir3_shader_variant *so)
++{
++   void *mem = ralloc_context(NULL);
++   unsigned writes = 1, windows = 1;
++   bool progress = false;
++
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list)
++         instr->data = NULL;
++   }
++
++   for (unsigned i = 0; i < ir->local_loads_count; i += 2) {
++      struct load *load = rzalloc(mem, struct load);
++      load->mov = ir->local_loads[i + 1];
++      ir->local_loads[i]->data = load;
++   }
++
++   foreach_block (block, &ir->block_list) {
++      struct ir3_instruction *address = NULL;
++      unsigned work = 0, loaded = 0;
++      writes++;
++
++      foreach_instr (instr, &block->instr_list) {
++         if (instr->barrier_class & IR3_BARRIER_SHARED_W)
++            writes++;
++
++         work += is_alu(instr);
++         if (instr->opc == OPC_LDL)
++            loaded += util_bitcount(instr->dsts[0]->wrmask);
++
++         if (instr->data) {
++            struct load *load = instr->data;
++            if (address != load->mov->address->def->instr) {
++               address = load->mov->address->def->instr;
++               windows++;
++            }
++            load->writes = writes;
++            load->window = windows;
++            continue;
++         }
++
++         int at = -1;
++         foreach_src_n (reg, n, instr) {
++            struct load *load = load_of(reg);
++            if (!load || at >= 0)
++               continue;
++
++            if (load->writes == writes && load->window == windows)
++               at = operand_of(instr, n);
++            if (at >= 0)
++               load->uses++;
++         }
++         foreach_src_n (reg, n, instr) {
++            struct load *load = load_of(reg);
++            if (load && (int)n != at)
++               load->apart = true;
++         }
++      }
++
++      if (work >= loaded * 8) {
++         for (unsigned i = 0; i < ir->local_loads_count; i += 2) {
++            struct load *load = ir->local_loads[i]->data;
++            if (ir->local_loads[i]->block == block)
++               load->apart = true;
++         }
++      }
++   }
++
++   unsigned *words = rzalloc_array(mem, unsigned, windows + 1);
++   for (unsigned i = 0; i < ir->local_loads_count; i += 2) {
++      struct load *load = ir->local_loads[i]->data;
++      if (load->uses > 2)
++         load->apart = true;
++      if (!load->apart && load->uses)
++         words[load->window]++;
++   }
++
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list) {
++         foreach_src_n (reg, n, instr) {
++            struct load *load = load_of(reg);
++            if (!load || load->apart || words[load->window] < 4)
++               continue;
++
++            int at = operand_of(instr, n);
++            assert(at >= 0);
++            if (at < 0)
++               continue;
++
++            instr->srcs[at] = ir3_reg_clone(ir, load->mov->srcs[0]);
++            ir3_instr_set_address(instr, load->mov->address->def->instr);
++            instr->barrier_class |= load->mov->barrier_class;
++            instr->barrier_conflict |= load->mov->barrier_conflict;
++            progress = true;
++            break;
++         }
++      }
++   }
++
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list)
++         instr->data = NULL;
++   }
++
++   so->local_operands = progress;
++   ir->local_loads_count = 0;
++   ralloc_free(mem);
++   return progress;
++}
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -740,6 +740,9 @@
+    /* Whether early preamble is enabled. */
+    bool early_preamble;
+ 
++   /* Whether the ALU reads local memory with relative registers. */
++   bool local_operands;
++
+    /* Size in bytes of required shared memory */
+    unsigned shared_size;
+ 
+diff --git a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
+--- a/src/freedreno/ir3/meson.build
++++ b/src/freedreno/ir3/meson.build
+@@ -93,6 +93,7 @@
+   'ir3_legalize.c',
+   'ir3_legalize_relative.c',
+   'ir3_liveness.c',
++  'ir3_local.c',
+   'ir3_lower_copies_validate.c',
+   'ir3_lower_parallelcopy.c',
+   'ir3_lower_shared_phi.c',
+diff --git a/src/freedreno/registers/adreno/a6xx.xml b/src/freedreno/registers/adreno/a6xx.xml
+--- a/src/freedreno/registers/adreno/a6xx.xml
++++ b/src/freedreno/registers/adreno/a6xx.xml
+@@ -4176,6 +4176,13 @@
+ 			</doc>
+ 		</bitfield>
+ 		<bitfield name="ALT_LM_ENCODE" pos="26" type="boolean"/>
++		<bitfield name="LOCALOPERANDS" pos="8" type="boolean" variants="A8XX-">
++			<doc>
++				Relative GPRs with a negative offset are words of local
++				memory: r&lt;a0.x + n - 512&gt; is word a0.x + n. Without it the
++				word is 2 * (a0.x + n).
++			</doc>
++		</bitfield>
+ 	</reg32>
+ 	<reg32 offset="0xa9b2" name="SP_CS_BOOLEAN_CF_MASK" type="hex" usage="compute"/>
+ 	<reg32 offset="0xa9b3" name="SP_CS_PROGRAM_COUNTER_OFFSET" type="uint" usage="compute"/>
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2504,7 +2504,8 @@
+       (v->constlen > 192 ? CONSTLEN_256 :
+       (v->constlen > 128 ? CONSTLEN_192 : CONSTLEN_128));
+    crb.add(
+-      A6XX_SP_CS_CNTL_1(.shared_size = shared_size, .constantrammode = mode));
++      A6XX_SP_CS_CNTL_1(.shared_size = shared_size, .constantrammode = mode,
++                        .localoperands = v->local_operands));
+ 
+    if (CHIP == A6XX && dev->physical_device->info->props.has_lpac) {
+       crb.add(HLSQ_CS_CTRL_REG1(CHIP, .shared_size = shared_size,

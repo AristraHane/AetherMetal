@@ -19,6 +19,7 @@
 #include <chrono>
 #include <mach/mach_time.h>
 #include <mutex>
+#include <new>
 #include <os/log.h>
 #include <pthread.h>
 
@@ -46,23 +47,30 @@ NSError *driverError(NSString *text) {
     return [NSError errorWithDomain:@"AdrenoMetal" code:1 userInfo:@{NSLocalizedDescriptionKey: text}];
 }
 
-void startThread(const char *name, std::function<void()> run) {
+bool startThread(const char *name, std::function<void()> run) {
     struct Start {
         const char *name;
         std::function<void()> run;
     };
     pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
-    pthread_t thread;
-    pthread_create(&thread, &attributes, [](void *argument) -> void * {
-        const std::unique_ptr<Start> start(static_cast<Start *>(argument));
-        pthread_setname_np(start->name);
-        start->run();
-        return nullptr;
-    }, new Start{name, std::move(run)});
-    pthread_attr_destroy(&attributes);
+    bool started = false;
+    if (pthread_attr_init(&attributes) == 0) {
+        if (pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED) == 0) {
+            pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
+            auto *context = new (std::nothrow) Start{name, std::move(run)};
+            pthread_t thread;
+            started = context && pthread_create(&thread, &attributes, [](void *argument) -> void * {
+                const std::unique_ptr<Start> start(static_cast<Start *>(argument));
+                pthread_setname_np(start->name);
+                start->run();
+                return nullptr;
+            }, context) == 0;
+            // Only a successful pthread_create transfers context to its thread.
+            if (!started) delete context;
+        }
+        pthread_attr_destroy(&attributes);
+    }
+    return started;
 }
 
 @implementation AdrenoDevice {

@@ -38,6 +38,7 @@ struct Allocation { void *memory; };
 @interface AdrenoBuffer : AdrenoResource {
 @public
     uint64_t _address;
+    NSUInteger _length;
     VkBuffer _buffer;
 }
 @end
@@ -146,6 +147,7 @@ static void transitions() {
     AdrenoBuffer *b = [AdrenoBuffer new];
     b->_memory = [AdrenoMemory new];
     b->_address = 0x100000000ull;
+    b->_length = 8192;
     b->_buffer = reinterpret_cast<VkBuffer>(b->_address);
     AdrenoTexture *textures[128];
     for (unsigned i = 0; i < 128; ++i) {
@@ -179,6 +181,9 @@ static void transitions() {
         compare(dst, sparse);
         assert(dst.buffer(i % 31).address == b->_address + 64 * i);
         assert(dst.buffer(i % 31).offset == 64 * i);
+        assert(dst.buffer(i % 31).length == b->_length);
+        assert(dst.buffer((i + 5) % 31).length == 0);
+        assert(dst.buffer((i + 13) % 31).length == 0);
         assert(dst.buffer((i + 17) % 31).offset == 64);
         compare(dst, low);
         compare(dst, empty);

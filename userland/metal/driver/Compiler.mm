@@ -3,11 +3,14 @@
 #import "Pipeline.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <sys/stat.h>
 #include <algorithm>
 
 namespace {
 
 thread_local uint64_t wantedCodedTextures;             // see makeForCodedTextures
+thread_local uint8_t wantedRefuted;                    // see makeWithoutAssuming
+thread_local uint8_t wantedPacked;                     // see makePacked
 
 }  // namespace
 
@@ -81,6 +84,8 @@ shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor) {
         .stage = shader::Stage::Compute,
         .threads = {uint16_t(threads.width), uint16_t(threads.height), uint16_t(threads.depth)},
         .codedTextures = wantedCodedTextures,
+        .refuted = wantedRefuted,
+        .packed = wantedPacked,
     };
 }
 
@@ -109,6 +114,20 @@ id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
     return made;
 }
 
+id makeWithoutAssuming(uint8_t refuted, NS_NOESCAPE id (^make)(void)) {
+    wantedRefuted = refuted;
+    id made = make();
+    wantedRefuted = 0;
+    return made;
+}
+
+id makePacked(uint8_t packed, NS_NOESCAPE id (^make)(void)) {
+    wantedPacked = packed;
+    id made = make();
+    wantedPacked = 0;
+    return made;
+}
+
 // ---- Metal's calls
 
 @implementation AdrenoDevice (Compiler)
@@ -119,6 +138,15 @@ id makeForCodedTextures(uint64_t textures, NS_NOESCAPE id (^make)(void)) {
     // Metal's cache key covers the function, the pipeline and the driver's key; this identity covers the compiler. See metal_driver.py.
     NSData *identity = [NSData dataWithContentsOfURL:[bundle URLForResource:@"compiler" withExtension:@"identity"]];
     if (!plugin || identity.length != CC_SHA256_DIGEST_LENGTH) return nil;
+    // A compiler put in place by itself, with the bundle's identity left as it was, must not answer from the last one's results.
+    NSMutableData *own = [identity mutableCopy];
+    struct stat file = {};
+    if (stat(plugin.fileSystemRepresentation, &file) == 0) {
+        uint64_t *words = static_cast<uint64_t *>(own.mutableBytes);
+        words[0] ^= uint64_t(file.st_size);
+        words[1] ^= uint64_t(file.st_mtimespec.tv_sec) << 30 ^ uint64_t(file.st_mtimespec.tv_nsec);
+    }
+    identity = own;
     // iOS: MTLCompilerService stops itself unless the path starts with one of two system folders. A test build inside an app stays reachable.
     if (![plugin hasPrefix:@"/System/Library/"]) plugin = [@"/System/Library/Extensions/../../.." stringByAppendingString:plugin];
     static constexpr uint32_t chip = shader::chipID;

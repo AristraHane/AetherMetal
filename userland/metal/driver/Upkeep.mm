@@ -79,18 +79,19 @@ uint64_t Upkeep::nextSerial() {
 
 Slice Upkeep::allocate(size_t bytes, size_t alignment) {
     size_t at = (_used + alignment - 1) & ~(alignment - 1);
-    if (_blocks.empty() || at + bytes > _blocks.back().memory.bytes) {
-        if (_heap) _blocks.push_back(_heap->lease(_device->_gpu, bytes));
+    const size_t whole = bytes + size_t(shader::mostAhead);  // for shaders that read all of a type where the application gave less
+    if (_blocks.empty() || at + whole > _blocks.back().memory.bytes) {
+        if (_heap) _blocks.push_back(_heap->lease(_device->_gpu, whole));
         else {
             ArgumentBlock block = {};
             os_unfair_lock_lock(&poolLock);
-            const bool pooled = bytes <= blockBytes && !pool().empty();
+            const bool pooled = whole <= blockBytes && !pool().empty();
             if (pooled) {
                 block = pool().back();
                 pool().pop_back();
             }
             os_unfair_lock_unlock(&poolLock);
-            _blocks.push_back(pooled ? block : makeBlock(_device->_gpu, std::max(bytes, blockBytes)));
+            _blocks.push_back(pooled ? block : makeBlock(_device->_gpu, std::max(whole, blockBytes)));
         }
         at = 0;
     }

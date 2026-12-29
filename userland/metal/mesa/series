@@ -28,3 +28,15 @@
 0030-tu-Point-a-copied-acceleration-structure-at-its-own-nodes.patch
 0031-tu-Build-acceleration-structures-without-the-shader-compiler.patch
 0032-tu-Let-ray-queries-miss-a-null-acceleration-structure.patch
+0033-ir3-sched-Don-t-let-false-dependencies-hold-back-loads.patch
+0034-ir3-ra-Read-the-sources-of-cat3-from-both-register-banks.patch
+0035-ir3-Use-the-scalar-ALU-only-in-the-preamble-on-gen8.patch
+0036-ir3-Read-local-memory-as-an-ALU-operand-on-gen8.patch
+0037-ir3-Shuffle-by-an-index-of-each-invocation-on-gen8.patch
+0038-ir3-Keep-workgroups-that-wait-for-others-whole.patch
+0039-ir3-Share-the-addresses-of-local-memory-beyond-4k.patch
+0040-ir3-Group-constant-loads-and-vectorize-derivatives.patch
+0041-ir3-Simplify-branch-values-and-share-sampler-aliases.patch
+0042-tu-Choose-render-and-workgroup-layout-on-gen8.patch
+0043-ir3-Keep-conditional-uploads-with-their-base.patch
+0044-tu-Track-explicit-vertex-bindings-and-dynamic-reads.patch

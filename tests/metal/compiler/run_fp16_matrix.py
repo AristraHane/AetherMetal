@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 
-def fixture(ta, tb):
+def fixture(ta, tb, shared=0, controls=0):
     """Synthetic 8 x 8 product with two independent transpose flags and a nonzero seed."""
     matrix = '<64 x half>'
     operation = '@air.simdgroup_matrix_8x8_'
@@ -29,7 +29,28 @@ declare {matrix} {multiply}({matrix}, {matrix}, {matrix})'''
 %u = call {matrix} {load}(ptr addrspace(1) %a, i64 8, <2 x i64> zeroinitializer, i1 {ta})
 %v = call {matrix} {load}(ptr addrspace(1) %b, i64 8, <2 x i64> zeroinitializer, i1 {tb})
 %w = call {matrix} {load}(ptr addrspace(1) %c, i64 8, <2 x i64> zeroinitializer, i1 false)
-%r = call {matrix} {multiply}({matrix} %u, {matrix} %v, {matrix} %w)
+'''
+    operands = ['%u', '%v']
+    if shared:
+        # Stage complete, already transposed factors into threadgroup memory.
+        read, write = load.replace('.p1', '.p3'), store.replace('.p1', '.p3')
+        declarations += f'''
+declare {matrix} {read}(ptr addrspace(3), i64, <2 x i64>, i1)
+declare void {write}({matrix}, ptr addrspace(3), i64, <2 x i64>, i1)
+declare void @air.simdgroup.barrier(i32, i32, i32)'''
+        stores, loads = [], []
+        for n, name in enumerate(operands):
+            if not shared & (1 << n):
+                continue
+            declarations += f'\n@tile{n} = internal addrspace(3) global [64 x half] undef, align 16'
+            layout = f'ptr addrspace(3) @tile{n}, i64 8, <2 x i64> zeroinitializer, i1 false'
+            stores.append(f'call void {write}({matrix} {name}, {layout})')
+            operands[n] = f'%from_tile{n}'
+            loads.append(f'{operands[n]} = call {matrix} {read}({layout})')
+        body += '\n'.join(stores + ['call void @air.simdgroup.barrier(i32 2, i32 4, i32 4)'] + loads)
+    flags = ('', 'reassoc ', 'contract ', 'reassoc contract ')[controls]
+    body += f'''
+%r = call {flags}{matrix} {multiply}({matrix} {operands[0]}, {matrix} {operands[1]}, {matrix} %w)
 call void {store}({matrix} %r, ptr addrspace(1) %d, i64 8, <2 x i64> zeroinitializer, i1 false)
 '''
     buffers = [(f'ptr addrspace(1) %{name}', f'!"air.buffer", !"air.location_index", i32 {i}, i32 1, !"air.read_write"')
@@ -57,7 +78,10 @@ def main():
         stage = Path(temporary)
         for a in (0, 1):
             for b in (0, 1):
-                (stage / f'mat{a}{b}.bc').write_bytes(fixture(a, b))
+                for shared in range(4):
+                    for controls in range(4):
+                        path = stage / f'mat{a}{b}{shared}{controls}.bc'
+                        path.write_bytes(fixture(a, b, shared, controls))
         sources = [p for p in sorted(compiler.glob('*.cpp')) if p.name != 'plugin.cpp']
         objects = settings['units'](sources, stage / 'objects', options)
         replay = stage / 'replay'

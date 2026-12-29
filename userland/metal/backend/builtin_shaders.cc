@@ -776,6 +776,10 @@ VKAPI_ATTR VkResult VKAPI_CALL printerPipeline(VkDevice, VkPipelineCache, uint32
     nir_shader *nir = tu_spirv_to_nir(printer.device, memory, 0, &info->stage, &key);
     if (!nir)
         return VK_ERROR_INITIALIZATION_FAILED;
+    // The builders' threadgroups wait for one another (the sort for the passes
+    // before, the prefix sums for the partition to the left): each has to get
+    // its turn, however many of them spin.
+    nir->info.occupancy_bounded_workgroup_fairness = true;
     struct ir3_shader_key ir3Key = {};
     struct tu_shader_info lowered = {};
     struct tu_shader *shader = nullptr;

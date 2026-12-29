@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Mon, 28 Dec 2026 21:30:00 -0500
+Subject: [PATCH] ir3: Keep workgroups that wait for others whole
+
+The sort of the acceleration structure builder spins until the workgroups of the
+pass before are done. With few registers there was room for two workgroups and
+the first waves of a third, which had taken its share of that pass and stood at
+a barrier for its last waves. Those had to wait for one of the two others, which
+waited for it: the GPU hung from about 50000 triangles on.
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -387,7 +387,40 @@ ir3_get_waves_per_wg(struct ir3_shader_variant *v, boo
+                                           compiler->info->wave_granularity) *
+           compiler->info->wave_granularity;
+ }
++
++/* The registers to declare for the workgroups in flight to be whole ones.
++ *
++ * Waves are launched as long as there are registers for them, also the first
++ * waves of a workgroup for whose last ones there is no room yet. With a barrier
++ * they wait for those, which wait for a workgroup before them to finish. If that
++ * one spins until this one has done its part, neither ever goes on, however
++ * fairly the waves take turns. So a shader that counts on forward progress
++ * between workgroups must not have such a remainder.
++ */
++static unsigned
++whole_workgroups_reg_count(struct ir3_shader_variant *v, unsigned reg_count,
++                           bool double_threadsize)
++{
++   if (!ir3_shader_compute(v) || !v->cs.round_robin_mode || !v->has_barrier ||
++       v->local_size_variable)
++      return reg_count;
+ 
++   const struct ir3_compiler *compiler = v->compiler;
++   unsigned granularity = compiler->info->wave_granularity;
++   unsigned wg_pairs = ir3_get_waves_per_wg(v, double_threadsize) / granularity;
++   unsigned file_size = compiler->reg_size_vec4 / (double_threadsize ? 2 : 1);
++
++   for (unsigned count = MAX2(reg_count, 1); file_size / count >= wg_pairs;
++        count++) {
++      unsigned pairs =
++         MIN2(file_size / count, compiler->info->max_waves / granularity);
++      if (pairs % wg_pairs == 0)
++         return count;
++   }
++
++   return reg_count;
++}
++
+ void
+ ir3_collect_info(struct ir3_shader_variant *v)
+ {
+@@ -638,6 +671,10 @@ ir3_collect_info(struct ir3_shader_variant *v)
+    unsigned min_reg_count = ir3_get_min_reg_count(v, info->double_threadsize);
+    if (min_reg_count > 0)
+       info->max_reg = MAX2(info->max_reg, min_reg_count - 1);
++   regs_count = whole_workgroups_reg_count(
++      v, MAX2(regs_count, min_reg_count), info->double_threadsize);
++   if (v->mergedregs)
++      info->max_reg = MAX2(info->max_reg, (int)regs_count - 1);
+ 
+    /* TODO this is different for earlier gens, but earlier gens don't use this */
+    info->subgroup_size = compiler->info->threadsize_base *

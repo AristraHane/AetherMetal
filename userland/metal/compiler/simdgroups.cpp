@@ -2,6 +2,7 @@
 #include "simdgroups.h"
 
 #include <functional>
+#include <string_view>
 #include <vector>
 
 #include "compiler/nir/nir.h"
@@ -13,7 +14,7 @@ namespace {
 
 struct Waves {
     nir_builder *b;
-    unsigned wave, threads;
+    unsigned wave, threads, said;
 
     nir_def *lane() const { return nir_load_subgroup_invocation(b); }           // of the wave
     nir_def *member() const { return nir_iand_imm(b, lane(), threads - 1); }    // of the simdgroup
@@ -49,7 +50,7 @@ struct Waves {
         };
         switch (i->intrinsic) {
         case nir_intrinsic_load_subgroup_invocation: return member();
-        case nir_intrinsic_load_subgroup_size: return nir_imm_int(b, threads);
+        case nir_intrinsic_load_subgroup_size: return nir_imm_int(b, said);
         case nir_intrinsic_ballot: return nir_pad_vector_imm_int(b, members(x), 0, 4);
         case nir_intrinsic_elect: return nir_ieq(b, nir_find_lsb(b, members(nir_imm_true(b))), member());
         case nir_intrinsic_vote_any: return nir_ine_imm(b, members(x), 0);
@@ -72,15 +73,14 @@ struct Waves {
 
 }  // namespace
 
-void splitWaves(nir_shader *shader, unsigned wave, unsigned threads) {
-    if (wave == threads) return;
+void splitWaves(nir_shader *shader, unsigned wave, unsigned threads, unsigned said) {
     nir_foreach_function_impl(impl, shader) {
         std::vector<nir_intrinsic_instr *> all;
         nir_foreach_block(block, impl)
             nir_foreach_instr(instruction, block)
-                if (instruction->type == nir_instr_type_intrinsic) all.push_back(nir_instr_as_intrinsic(instruction));
+                if (instruction->type == nir_instr_type_intrinsic && (wave != threads || nir_instr_as_intrinsic(instruction)->intrinsic == nir_intrinsic_as_uniform)) all.push_back(nir_instr_as_intrinsic(instruction));
         nir_builder b = nir_builder_create(impl);
-        const Waves waves{&b, wave, threads};
+        const Waves waves{&b, wave, threads, said};
         bool changed = false;
         for (auto *i : all) {
             b.cursor = nir_before_instr(&i->instr);
@@ -102,6 +102,53 @@ void orderThreads(nir_shader *shader) {
             nir_foreach_instr(instruction, block)
                 if (instruction->type == nir_instr_type_intrinsic && knowsItsSimdgroup(nir_instr_as_intrinsic(instruction)))
                     shader->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
+}
+
+bool packGroups(nir_shader *shader, const uint16_t threads[3], unsigned shift, unsigned axis, unsigned strideOffset, unsigned constantBytes) {
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    std::vector<nir_intrinsic_instr *> all;
+    nir_foreach_block(block, impl)
+        nir_foreach_instr(instruction, block)
+            if (instruction->type == nir_instr_type_intrinsic) all.push_back(nir_instr_as_intrinsic(instruction));
+
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+    nir_def *place = nir_load_local_invocation_id(&b), *wide = nir_load_workgroup_id(&b), *groups = nir_load_num_workgroups(&b);
+    nir_def *deep = nir_channel(&b, place, 2), *which = nir_udiv_imm(&b, deep, threads[2]);
+    nir_def *local = nir_vector_insert_imm(&b, place, nir_umod_imm(&b, deep, threads[2]), 2);
+    nir_def *group = nir_vector_insert_imm(&b, wide, nir_ior(&b, nir_ishl_imm(&b, nir_channel(&b, wide, axis), shift), which), axis);
+    nir_def *count = nir_vector_insert_imm(&b, groups, nir_ishl_imm(&b, nir_channel(&b, groups, axis), shift), axis);
+    nir_def *size = nir_imm_ivec3(&b, threads[0], threads[1], threads[2]);
+    nir_def *stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, strideOffset), .base = 0, .range = constantBytes);
+    nir_def *start = nir_imul(&b, which, stride);
+
+    for (auto *i : all) {
+        b.cursor = nir_before_instr(&i->instr);
+        nir_def *made = nullptr;
+        switch (i->intrinsic) {
+        case nir_intrinsic_load_local_invocation_id: made = local; break;
+        case nir_intrinsic_load_workgroup_id: made = group; break;
+        case nir_intrinsic_load_num_workgroups: made = count; break;
+        case nir_intrinsic_load_workgroup_size: made = size; break;
+        case nir_intrinsic_load_global_invocation_id: made = nir_iadd(&b, nir_imul(&b, group, size), local); break;
+        case nir_intrinsic_load_local_invocation_index: case nir_intrinsic_load_global_invocation_index: case nir_intrinsic_load_workgroup_index:
+        case nir_intrinsic_load_subgroup_id: case nir_intrinsic_load_num_subgroups: return false;
+        case nir_intrinsic_load_shared: case nir_intrinsic_store_shared: case nir_intrinsic_shared_atomic: case nir_intrinsic_shared_atomic_swap: {
+            nir_src *offset = nir_get_io_offset_src(i);
+            nir_src_rewrite(offset, nir_iadd(&b, offset->ssa, start));
+            continue;
+        }
+        default:
+            if (std::string_view(nir_intrinsic_infos[i->intrinsic].name).find("shared") != std::string_view::npos) return false;
+            continue;
+        }
+        nir_def_replace(&i->def, i->def.bit_size == 32 ? made : nir_u2uN(&b, made, i->def.bit_size));
+    }
+    auto &info = shader->info;
+    info.workgroup_size[2] = threads[2] << shift;
+    info.shared_size <<= shift;
+    info.derivative_group = DERIVATIVE_GROUP_LINEAR;   // so the threads of each are neighbours in the wave
+    nir_progress(true, impl, nir_metadata_none);
+    return true;
 }
 
 }  // namespace compiler

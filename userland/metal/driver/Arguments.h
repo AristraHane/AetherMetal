@@ -17,13 +17,14 @@ struct BoundBuffer {
     VkDeviceSize offset;
     AdrenoMemory *__unsafe_unretained _Nullable memory;                 // null for bytes given by value
     uint32_t stride;                                   // of its elements, when the pipeline leaves that to the encoder
+    uint64_t length;                                   // of the whole buffer, which begins OFFSET ahead of the address; zero: unknown
 };
 
 class StageArguments {
 public:
     // The callers have put the objects in the command buffer's upkeep, so the table holds plain pointers.
     void setBuffer(AdrenoBuffer *_Nullable buffer, NSUInteger offset, NSUInteger index, NSUInteger stride = 0) {
-        editBuffer(index) = buffer ? BoundBuffer{buffer->_address + offset, buffer->_buffer, offset, buffer->_memory, uint32_t(stride)} : BoundBuffer{};
+        editBuffer(index) = buffer ? BoundBuffer{buffer->_address + offset, buffer->_buffer, offset, buffer->_memory, uint32_t(stride), buffer->_length} : BoundBuffer{};
         _changed = true;
     }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {
@@ -33,7 +34,7 @@ public:
         _changed = true;
     }
     void setBytes(const Slice &slice, NSUInteger index, NSUInteger stride = 0) {
-        editBuffer(index) = {slice.address, slice.buffer, slice.offset, nil, uint32_t(stride)};
+        editBuffer(index) = {slice.address, slice.buffer, slice.offset, nil, uint32_t(stride), 0};
         _changed = true;
     }
     // What a function takes in place of a buffer.
@@ -92,7 +93,7 @@ public:
         _changed = true;
     }
     void setAddress(uint64_t address, AdrenoMemory *_Nullable memory, NSUInteger index) {
-        editBuffer(index) = {address, VK_NULL_HANDLE, 0, memory, 0};
+        editBuffer(index) = {address, VK_NULL_HANDLE, 0, memory, 0, 0};
         _changed = true;
     }
     void setStride(NSUInteger stride, NSUInteger index) { editBuffer(index).stride = uint32_t(stride); }
@@ -167,6 +168,31 @@ public:
         if (arguments.readsGrid) memcpy(contents + arguments.gridOffset(), grid, sizeof *grid);
         if (factors) memcpy(contents + arguments.factorsOffset(), factors, sizeof *factors);
         return record.address;
+    }
+
+    // Whether one of the buffers READ may lead to bytes of one of WRITTEN.
+    bool overlap(uint32_t read, uint32_t written) const {
+        for (uint32_t left = read; left; left &= left - 1) {
+            const BoundBuffer &a = _buffers[std::countr_zero(left)];
+            if (!a.memory) continue;                   // nothing, or bytes given by value
+            const uint64_t start = a.address - a.offset;
+            for (uint32_t others = written; others; others &= others - 1) {
+                const BoundBuffer &b = _buffers[std::countr_zero(others)];
+                const uint64_t from = b.address - b.offset;
+                if (a.memory == b.memory && (!a.length || !b.length || (start < from + b.length && from < start + a.length))) return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether BYTES from the start of each of the BUFFERS on are mapped.
+    bool reach(uint32_t buffers, uint32_t bytes) const {
+        for (uint32_t left = buffers; left; left &= left - 1) {
+            const BoundBuffer &a = _buffers[std::countr_zero(left)];
+            if (!a.address || (!a.memory && a.handle)) continue;            // code reads the record in place of nothing; Upkeep leaves room behind values
+            if ((a.address & (vm_page_size - 1)) + bytes > vm_page_size && a.offset + bytes > a.length) return false;
+        }
+        return true;
     }
 
     // Threadgroup memory bound for the function, on top of what it declares.

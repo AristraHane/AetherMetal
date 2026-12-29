@@ -69,6 +69,7 @@ public:
     Translation run();
 
     // What builtin emitters use.
+    unsigned tensorWords();
     nir_builder b{};
     const EntryPoint &entry;
     const shader::CompileKey &key;
@@ -91,10 +92,12 @@ public:
     Value load(nir_deref_instr *, llvm::Type *, unsigned access);
     void store(nir_deref_instr *, llvm::Type *, const Value &, unsigned access);
     void copy(const llvm::Value *to, const llvm::Value *from, uint64_t bytes, unsigned toAlign, unsigned fromAlign, bool overlapping);
+    nir_block *block();
     void each(nir_def *first, nir_def *end, nir_def *step, llvm::function_ref<void(nir_def *)>);          // a loop
     void fill(const llvm::Value *to, uint8_t byte, uint64_t bytes, unsigned align);
 
     // stage_io.cpp
+    std::optional<unsigned> neighbours();              // the axis that a simdgroup's threads follow each other on, counted on from then on
     nir_def *heapSlot(const llvm::Value *resource) {
         nir_def *id = nir_u2u32(&b, def(resource));
         // A pool ID counts groups of slots. The shift also discards the tag bit.
@@ -139,11 +142,11 @@ private:
     void branch(const llvm::Instruction *terminator, std::unordered_map<const llvm::BasicBlock *, nir_block *> &, nir_block *after);
     nir_def *compare(const llvm::CmpInst &);
     Value select(nir_def *condition, const Value &, const Value &, llvm::Type *);
-    nir_block *block();
     void addLeaves(llvm::Type *, bool inShader, Leaves &);
     void put(const Value &, const Leaves &, unsigned &at);
     Value take(llvm::Type *, const Leaves &, unsigned &at);
     void finish();
+    std::optional<std::optional<unsigned>> alongAxis;  // see neighbours
 
     // raytracing.cpp
     struct RayQuery {
@@ -166,6 +169,8 @@ private:
     nir_constant *initializer(const llvm::Constant *);
     void repeat(unsigned count, llvm::function_ref<void(nir_def *)>);
     void lowerMemory();
+    void readParametersAhead();
+    void readThroughDescriptors();                     // see described.cpp
     bool readTable(nir_builder *, nir_intrinsic_instr *);
 
     // stage_io.cpp
@@ -195,6 +200,7 @@ private:
     std::vector<nir_shader *> rasterStage();
 
     const llvm::Module &module;
+    unsigned descriptorWords = 0;                      // deferred until tensor_inline is used
     MeshSlot slot;
     nir_def *slotAddress = nullptr;                    // mesh
     nir_def *payload = nullptr, *gridAddress = nullptr;                    // object

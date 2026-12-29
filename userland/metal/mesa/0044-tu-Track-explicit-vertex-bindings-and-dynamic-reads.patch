@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Project Pandora <pandora@localhost>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] tu: Track explicit vertex bindings and dynamic attachment reads
+
+Emit sparse vertex state without losing earlier or null bindings
+when the command processor replaces a pending draw state. Keep actual
+attachment barriers and ordered fragment reads in render mode selection.
+Unused dynamic input slots alone need not force replay.
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1626,8 +1626,12 @@
+           * actual resolves and reads rather than the size of the arrays.
+           */
+          bool local_read = subpass->input_count && pass != &cmd->dynamic_pass;
++         /* A read-only mask describes possible unused slots as well.
++          * A dynamic pass with one draw needs the actual FS usage.
++          */
+          local_read |= cmd->state.rp.input_attachment_read_barrier ||
+-                       cmd->state.rp.read_only_input_attachments ||
++                       (cmd->state.rp.read_only_input_attachments &&
++                        pass != &cmd->dynamic_pass) ||
+                        cmd->state.rp.last_draw_ordered;
+          bool resolve = false;
+          for (unsigned i = 0; i < pass->attachment_count; ++i)
+@@ -4686,7 +4690,7 @@
+    cmd_buffer->trace_renderpass_start =
+       u_trace_begin_iterator(&cmd_buffer->rp_trace);
+ 
+-   cmd_buffer->state.max_vbs_bound = 0;
++   cmd_buffer->state.bound_vbs_mask = 0;
+ 
+    cmd_buffer->vsc_initialized = false;
+    cmd_buffer->prev_fsr_is_null = false;
+@@ -4942,15 +4946,23 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs cs;
+ 
+-   cmd->state.max_vbs_bound = MAX2(
+-      cmd->state.max_vbs_bound, firstBinding + bindingCount);
++   /* A later CP_SET_DRAW_STATE may supersede an earlier state before
++    * either runs. Each snapshot includes every explicitly bound slot,
++    * including null descriptors and bindings unused by the current pipeline.
++    * Holes before the first binding and untouched gaps need no packet.
++    */
++   static_assert(MAX_VBS <= 32);
++   if (!bindingCount)
++      return;
++   uint32_t &bound_vb_mask = cmd->state.bound_vbs_mask;
++   bound_vb_mask |= BITFIELD_RANGE(firstBinding, bindingCount);
+ 
+    if (pStrides) {
+       vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount,
+                                         pStrides);
+    }
+ 
+-   cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
++   cmd->state.vertex_buffers.size = 4 * util_bitcount(bound_vb_mask);
+    cmd->state.vertex_buffers.iova =
+       tu_cs_draw_state(&cmd->sub_cs, &cs, cmd->state.vertex_buffers.size).iova;
+ 
+@@ -4966,7 +4978,7 @@
+       }
+    }
+ 
+-   for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
++   u_foreach_bit (i, bound_vb_mask) {
+       tu_cs_emit_regs(&cs,
+                       A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
+                       A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -521,7 +521,8 @@
+       uint32_t size;
+    } vb[MAX_VBS];
+ 
+-   uint32_t max_vbs_bound;
++   /* Slots explicitly set in the current command buffer recording. */
++   uint32_t bound_vbs_mask;
+ 
+    bool has_fdm;
+    /* See tu_pipeline::per_view_viewport */

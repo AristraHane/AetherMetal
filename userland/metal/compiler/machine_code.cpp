@@ -113,7 +113,9 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
         tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
         const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
         s->info.api_subgroup_size = s->info.min_subgroup_size = s->info.max_subgroup_size = width;
-        if (stage.threadExecutionWidth) splitWaves(s, width, stage.threadExecutionWidth);
+        const unsigned small = key.packed ? key.threads[0] * key.threads[1] * key.threads[2] : width;
+        if (key.packed && stage.threadExecutionWidth && small < 4) throw Refusal("Threadgroups of less than a quad cannot share a wave");
+        if (stage.threadExecutionWidth) splitWaves(s, width, std::min<unsigned>(stage.threadExecutionWidth, small), stage.threadExecutionWidth);
         else stage.threadExecutionWidth = width;
         if (which == MESA_SHADER_COMPUTE) orderThreads(s);
         NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, nullptr);
@@ -147,8 +149,10 @@ void CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader::Co
             stage.codeBytes[written++] = bytes.size;
             code.insert(code.end(), bytes.data, bytes.data + bytes.size);
             blob_finish(&bytes);
-            if (s->variant->type == MESA_SHADER_COMPUTE)
+            if (s->variant->type == MESA_SHADER_COMPUTE) {
+                if (!s->variant->local_operands) stage.assumes &= ~uint32_t(shader::LowMemoryOnly);
                 stage.maxTotalThreads = s->variant->has_barrier ? std::min<unsigned>(most, s->variant->info.max_waves * s->variant->info.subgroup_size) : most;
+            }
         }
     }
     best.free(compiler);

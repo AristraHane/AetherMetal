@@ -39,5 +39,9 @@ id withFunctions(id descriptor, NSString *place, NSArray<id<MTLFunction>> *_Null
 
 // Runs MAKE, which makes a pipeline whose TEXTURES hold codes. Metal asks for keys on the thread that makes a pipeline.
 id _Nullable makeForCodedTextures(uint64_t textures, NS_NOESCAPE id _Nullable (^make)(void));
+// The same for a kernel with dispatches for which the REFUTED shader::Assumptions do not hold.
+id _Nullable makeWithoutAssuming(uint8_t refuted, NS_NOESCAPE id _Nullable (^make)(void));
+// For several threadgroups in one wave: a shader::Packed.
+id _Nullable makePacked(uint8_t packed, NS_NOESCAPE id _Nullable (^make)(void));
 
 NS_ASSUME_NONNULL_END

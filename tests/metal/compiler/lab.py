@@ -18,7 +18,7 @@ class CompileKey(c.Structure):
     _fields_ = [('stage', c.c_uint8), ('samples', c.c_uint8), ('amplification', c.c_uint8), ('flipsPointCoord', c.c_uint8),
                 ('tessellation', c.c_uint8 * 4), ('threads', c.c_uint16 * 3), ('colorCodes', c.c_uint16), ('codedTextures', c.c_uint64),
                 ('meshed', c.c_uint8), ('tile', c.c_uint8), ('srgbColors', c.c_uint8), ('turns', c.c_uint8), ('signedColors', c.c_uint8),
-                ('unused', c.c_uint8 * 3), ('varyings', c.c_uint32 * 32)]
+                ('refuted', c.c_uint8), ('packed', c.c_uint8), ('unused', c.c_uint8), ('varyings', c.c_uint32 * 32)]
 
 
 class SamplerState(c.Structure):
@@ -42,7 +42,8 @@ class CompiledStage(c.Structure):
                 ('threadgroupBytes', c.c_uint32), ('threads', c.c_uint16 * 3), ('threadExecutionWidth', c.c_uint16), ('maxTotalThreads', c.c_uint16),
                 ('readsAttachments', c.c_uint8), ('writesAttachments', c.c_uint8), ('flags', c.c_uint8), ('ordered', c.c_uint8), ('imageblockBytes', c.c_uint32),
                 ('vertexAttributes', c.c_uint32), ('floatAttributes', c.c_uint32), ('varyings', c.c_uint32 * 32), ('mesh', MeshShape), ('encodedDraws', c.c_uint32),
-                ('tableFunctions', c.c_uint32 * 32), ('codeBytes', c.c_uint32 * 3)]
+                ('tableFunctions', c.c_uint32 * 32), ('assumes', c.c_uint32), ('readsApart', c.c_uint32), ('writesApart', c.c_uint32),
+                ('readsAhead', c.c_uint32), ('aheadBytes', c.c_uint32), ('asksSize', c.c_uint32), ('codeBytes', c.c_uint32 * 3)]
 
 
 class Draw(c.Structure):
@@ -57,7 +58,9 @@ BUILD = Path(os.environ['METAL_COMPILER_LAB'])
 _compiler = c.CDLL(str(BUILD / 'compiler.so'), os.RTLD_LOCAL | os.RTLD_NOW)
 # translate copies the whole header into Python-owned storage. Check the ABI before exchanging any stage.
 _layout = (c.sizeof(CompileKey), c.sizeof(Arguments), c.sizeof(CompiledStage), CompileKey.varyings.offset,
-           CompiledStage.threadExecutionWidth.offset, CompiledStage.varyings.offset, CompiledStage.codeBytes.offset)
+           CompiledStage.threadExecutionWidth.offset, CompiledStage.varyings.offset, CompiledStage.codeBytes.offset,
+           CompileKey.refuted.offset, CompileKey.packed.offset, CompiledStage.assumes.offset, CompiledStage.readsApart.offset,
+           CompiledStage.writesApart.offset, CompiledStage.readsAhead.offset, CompiledStage.aheadBytes.offset, CompiledStage.asksSize.offset)
 if not hasattr(_compiler, 'matches_layout'):
     raise RuntimeError('Rebuild compiler.so with the current tests before running the compiler lab')
 _compiler.matches_layout.argtypes = [c.c_size_t] * len(_layout)

@@ -2,6 +2,7 @@
 #pragma once
 #import "Compiler.h"
 
+#include <string>
 #include <atomic>
 #include <vector>
 
@@ -93,6 +94,8 @@ struct MeshStage {
     MTL4PipelineStageDynamicLinkingDescriptor *_Nullable _linking4;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
+    uint32_t _assumes, _readsApart, _writesApart, _readsAhead, _aheadBytes;                      // see CompiledStage
+    uint8_t _packed;                                   // see shader::Packed
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device
                              descriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -101,6 +104,10 @@ struct MeshStage {
 - (uint64_t)commandNumber;
 - (nullable AdrenoComputePipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(AdrenoCommandBuffer *)commands;
 - (nullable AdrenoComputePipeline *)pipelineForThreadgroup:(MTLSize)size in:(AdrenoCommandBuffer *)commands;
+- (nullable AdrenoComputePipeline *)pipelineWithout:(uint32_t)refuted in:(AdrenoCommandBuffer *)commands;   // shader::Assumptions
+// The variant for the size of these threadgroups, each with so many BYTES of memory, which has several small ones in a wave; nil where there
+// is none or it is still being compiled. The caller has to see whether what that assumes holds.
+- (nullable AdrenoComputePipeline *)madeFor:(const adreno::Dispatch &)dispatch bytes:(uint32_t)bytes;
 @end
 
 // A tile function, which runs as a compute shader between two parts of its render pass, see shader::Imageblock.

@@ -42,9 +42,21 @@ static bool grow(Device *d, uint32_t minimum = 0) {
     return true;
 }
 
+static void write(Device *d, uint32_t slot, VkDescriptorType type, const VkDescriptorDataEXT &data) {
+    const VkDescriptorGetInfoEXT get = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT, .type = type, .data = data};
+    vkGetDescriptorEXT(d->handle, &get, shader::heapSlotBytes, descriptor(state(d).heap, slot));
+}
+
 bool makeHeap(Device *d) {
-    state(d).heap.touched = emptySlots;
-    return grow(d);
+    static_assert(shader::firstWindow == emptySlots && shader::windowStart(0));      // where Turnip takes zero for no buffer
+    state(d).heap.touched = shader::windowSlot(shader::windows);
+    if (!grow(d)) return false;
+    for (uint32_t i = 0; i < shader::windows; i++) {
+        const VkDescriptorAddressInfoEXT window = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, .address = shader::windowStart(i),
+                                                   .range = shader::windowBytes};
+        write(d, shader::windowSlot(i), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {.pStorageBuffer = &window});
+    }
+    return true;
 }
 
 // COUNT slots in a row. They stay together, for the next one who wants as many.
@@ -199,11 +211,6 @@ void releaseSlot(Device *d, uint32_t slot) {
         heap.samplerAt.erase(sampler);
     }
     heap.freed.push_back({state(d).jobs.newest(), slot});
-}
-
-static void write(Device *d, uint32_t slot, VkDescriptorType type, const VkDescriptorDataEXT &data) {
-    const VkDescriptorGetInfoEXT get = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT, .type = type, .data = data};
-    vkGetDescriptorEXT(d->handle, &get, shader::heapSlotBytes, descriptor(state(d).heap, slot));
 }
 
 void writeTexture(Device *d, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable) {

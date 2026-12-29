@@ -47,9 +47,11 @@ struct Kernel {
         });
         return true;
     }
-    void start(std::function<void()> run) const {
+    void discard(Alarm) const {}
+    bool start(std::function<void()> run) const {
         machine->threads++;
         std::thread(std::move(run)).detach();
+        return true;
     }
 };
 

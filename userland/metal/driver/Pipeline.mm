@@ -188,6 +188,15 @@ constexpr VkDynamicState dynamicStates[] = {
     VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT, VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT,
 };
 
+NSString *sampleCountProblem(AdrenoDevice *device, NSUInteger count) {
+    return count && ![device supportsTextureSampleCount:count] ? @"unsupported raster sample count" : nil;
+}
+
+NSString *eightSampleProblem(MTLPixelFormat pixelFormat) {
+    return pixelFormat != MTLPixelFormatInvalid && format::info(pixelFormat).blockBytes > 8
+               ? @"8x MSAA needs colour formats of at most 64 bits per pixel" : nil;
+}
+
 NSString *stageProblem(NSData *output, const shader::CompileKey &key) {
     if (output.length < sizeof(shader::CompiledStage)) return @"the compiler returned no code";
     shader::CompiledStage compiled;
@@ -311,13 +320,12 @@ uint32_t encodedDraws() { return drawsEncoded; }
         key.codedTextures = fragment->_compiled.key.codedTextures;
         problem = stageProblem(fragment->_output, key);
     }
-    if (!problem && descriptor.rasterSampleCount && ![device supportsTextureSampleCount:descriptor.rasterSampleCount])
-        problem = @"unsupported raster sample count";
+    const NSUInteger samples = problem ? 0 : descriptor.rasterSampleCount;
+    if (!problem) problem = sampleCountProblem(device, samples);
     for (unsigned i = 0; i < 8 && !problem; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
-        if (descriptor.rasterSampleCount == 8 && color.pixelFormat != MTLPixelFormatInvalid && format::info(color.pixelFormat).blockBytes > 8)
-            problem = @"8x MSAA needs colour formats of at most 64 bits per pixel";
-        else if (!colorCode(color)) problem = @"BGR10_XR cannot be blended with these factors";
+        if (samples == 8) problem = eightSampleProblem(color.pixelFormat);
+        if (!problem && !colorCode(color)) problem = @"BGR10_XR cannot be blended with these factors";
     }
     forEachBit(vertex->_compiled.vertexAttributes, [&](unsigned location) {
         if (!problem && !attributeFormat(descriptor.vertexDescriptor, vertex->_compiled, location))
@@ -608,7 +616,12 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     MTLComputePipelineDescriptor *_descriptor;
     NSUInteger _executionWidth;
     NSUInteger _fitting;                               // the threads this code has registers for
-    PipelineVariants<AdrenoComputePipeline *> _coded, _wide;
+    uint8_t _refuted;                                  // see CompileKey
+    PipelineVariants<AdrenoComputePipeline *> _coded, _wide, _careful;
+    std::mutex _packLock;
+    std::map<uint64_t, AdrenoComputePipeline *> _packs;                                          // by shape and shader::Packed, see madeFor; nil until there is one
+    uint32_t _smallGroups, _threadsSeen;               // since the last of those was asked for
+    bool _asksSize;
 }
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device
@@ -621,6 +634,14 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     const shader::CompiledStage &compiled = kernel->_compiled;
     shader::CompileKey key = compileKey(descriptor);
     key.codedTextures = compiled.key.codedTextures;
+    key.refuted = _refuted = compiled.key.refuted;
+    key.packed = _packed = compiled.key.packed;
+    _assumes = compiled.assumes;
+    _readsApart = compiled.readsApart;
+    _writesApart = compiled.writesApart;
+    _readsAhead = compiled.readsAhead;
+    _aheadBytes = compiled.aheadBytes;
+    _asksSize = compiled.asksSize;
     NSString *problem = linkProblem(descriptor.linkedFunctions) ?: stageProblem(kernel->_output, key);
     checkNames(descriptor.linkedFunctions, compiled);
     if (!problem && !_stage.load(device->_gpu, kernel->_output)) problem = noMemory;
@@ -682,6 +703,77 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     });
 }
 
+// Slower code that does not count on what is REFUTED.
+- (AdrenoComputePipeline *)pipelineWithout:(uint32_t)refuted in:(AdrenoCommandBuffer *)commands {
+    if (!(_assumes & refuted)) return self;
+    const uint8_t all = _refuted | uint8_t(refuted);
+    return findVariant(_careful, all, _kernel.arguments.codedTextures, @"a dispatch that the function cannot be compiled for", commands, [&](NSError **error) {
+        MTLComputePipelineDescriptor *same = [self->_descriptor copy];
+        same.maxTotalThreadsPerThreadgroup = self.maxTotalThreadsPerThreadgroup;                 // that code has to do for all that this has registers for
+        return (AdrenoComputePipeline *)makeWithoutAssuming(all, ^id {
+            return [self->_device newComputePipelineStateWithDescriptor:same options:MTLPipelineOptionNone reflection:nil error:error];
+        });
+    });
+}
+
+// How many small threadgroups can share a wave, see shader::Packed; none if DISPATCH does not have such.
+- (shader::Packed)packingOf:(const adreno::Dispatch &)dispatch bytes:(uint32_t)bytes __attribute__((objc_direct)) {
+    constexpr uint32_t wave = 64, fewest = 8;
+    const uint32_t *size = dispatch.threadsPerThreadgroup, *groups = dispatch.threadgroups, threads = size[0] * size[1] * size[2];
+    if (threads > wave / 2 || !std::has_single_bit(threads) || _fitting < wave) return {};
+    // What the ALU reads from threadgroup memory without a load is fast only where the whole wave reads the same.
+    if (_assumes & shader::LowMemoryOnly || _kernel.arguments.imageblock || groups[0] * groups[1] * groups[2] < fewest) return {};
+    shader::Packed packed = {.shift = unsigned(std::countr_zero(wave / threads))};
+    unsigned best = 0;
+    for (unsigned i = 0; i < 3; ++i)
+        if (const unsigned shift = std::min<unsigned>(std::countr_zero(groups[i]), packed.shift); shift > best) {
+            best = shift;
+            packed.axis = i;
+        }
+    packed.shift = best;
+    return !best || uint64_t(bytes) << best > _device.maxThreadgroupMemoryLength ? shader::Packed{} : packed;
+}
+
+// Better code for just the threadgroups of DISPATCH, all whole. It is compiled on the side once there have been enough of them.
+- (AdrenoComputePipeline *)madeFor:(const adreno::Dispatch &)dispatch bytes:(uint32_t)bytes {
+    constexpr uint32_t enoughGroups = 4096, enoughThreads = 1 << 18;                             // a program that has little to do is not worth a compilation
+    if (dispatch.indirect || dispatch.threadsPerGrid[0] || _packed) return nil;
+    const uint32_t *size = dispatch.threadsPerThreadgroup, *groups = dispatch.threadgroups;
+    const shader::Packed packed = [self packingOf:dispatch bytes:bytes];
+    if (!packed.shift && (!_asksSize || _requiredThreads.width)) return nil;
+    const MTLSize exact = MTLSizeMake(size[0], size[1], size[2]);
+    const uint64_t shape = size[0] | size[1] << 12 | uint64_t(size[2]) << 24 | uint64_t(packed.code()) << 36;
+    {
+        std::lock_guard lock(_packLock);
+        if (const auto known = _packs.find(shape); known != _packs.end()) return known->second;
+        uint32_t &seen = packed.shift ? _smallGroups : _threadsSeen;
+        const uint32_t enough = packed.shift ? enoughGroups : enoughThreads;
+        const uint64_t now = uint64_t(groups[0]) * groups[1] * groups[2] * (packed.shift ? 1 : size[0] * size[1] * size[2]);
+        seen += uint32_t(std::min<uint64_t>(now, enough));
+        if (seen < enough) return nil;
+        seen = 0;
+        _packs[shape] = nil;
+    }
+    void (^make)(void) = ^{
+        MTLComputePipelineDescriptor *same = [self->_descriptor copy];
+        same.requiredThreadsPerThreadgroup = exact;
+        AdrenoComputePipeline *made = makeForCodedTextures(self->_kernel.arguments.codedTextures, ^id {
+            return makeWithoutAssuming(self->_refuted, ^id {
+                return makePacked(packed.code(), ^id {
+                    return [self->_device newComputePipelineStateWithDescriptor:same options:MTLPipelineOptionNone reflection:nil error:nil];
+                });
+            });
+        });
+        if (!made || made->_packed != packed.code() || made->_assumes & ~(self->_assumes | shader::WholeGroups)) return;
+        if (made->_fitting < exact.width * exact.height * exact.depth) return;
+        std::lock_guard lock(self->_packLock);
+        self->_packs[shape] = made;
+    };
+    static dispatch_queue_t queue = dispatch_queue_create("AdrenoPack", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    dispatch_async(queue, make);
+    return nil;
+}
+
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function { return handleOf(function, _descriptor.linkedFunctions, _device); }
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name { return handleNamed(name, _descriptor.linkedFunctions, _device); }
 
@@ -728,10 +820,22 @@ REFUSED_OBJECT(functionReflectionWithFunctionDescriptor:(MTLFunctionDescriptor *
     if (!(self = [super initWithDeviceAndTileDesc:device tilePipelineStateDescriptor:descriptor])) return nil;
     _device = device;
     _descriptor = [descriptor copy];
+    // Validate the descriptor before relying on the byte-sized sample count in the tile key.
+    const NSUInteger samples = descriptor.rasterSampleCount;
+    NSString *problem = linkProblem(descriptor.linkedFunctions) ?: sampleCountProblem(device, samples);
+    if (samples == 8) {
+#pragma clang loop unroll(disable)
+        for (unsigned i = 0; i < 8 && !problem; i++)
+            problem = eightSampleProblem(descriptor.colorAttachments[i].pixelFormat);
+    }
+    if (problem) {
+        if (error) *error = problem;
+        return nil;
+    }
     const shader::CompiledStage &compiled = tile->_compiled;
     shader::CompileKey key = tileKey(descriptor);
     key.codedTextures = compiled.key.codedTextures;
-    NSString *problem = linkProblem(descriptor.linkedFunctions) ?: stageProblem(tile->_output, key);
+    problem = stageProblem(tile->_output, key);
     checkNames(descriptor.linkedFunctions, compiled);
     if (!problem && !_stage.load(device->_gpu, tile->_output)) problem = noMemory;
     if (!problem && !makeComputePipeline(device->_gpu, _stage.link(0), &_pipeline)) problem = noMemory;

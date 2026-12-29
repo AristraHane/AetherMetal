@@ -48,7 +48,7 @@ uint32_t prepareDispatch(Device *d, VkPipeline kernel, uint32_t *words, void *dr
                                      : variant->constlen > 192 ? CONSTLEN_256
                                      : variant->constlen > 128 ? CONSTLEN_192
                                                                : CONSTLEN_128;
-    return A6XX_SP_CS_CNTL_1_CONSTANTRAMMODE(mode);
+    return A6XX_SP_CS_CNTL_1_CONSTANTRAMMODE(mode) | COND(variant->local_operands, A6XX_SP_CS_CNTL_1_LOCALOPERANDS);
 }
 
 void dispatchEncoded(VkCommandBuffer commands, uint64_t words, uint64_t driverParameters) {
