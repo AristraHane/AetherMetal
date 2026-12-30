@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ir3: Share induction work across weighted reductions
+
+Fuse independent read-only loops with the same uniform guard and bound.
+Keep the per-iteration branches and both accumulation orders. Decline
+the transformation if a resource could change or a use depends on the
+first result.
+---
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1778,6 +1778,12 @@
+ 
+    progress |= OPT(s, ir3_nir_opt_subgroups, so);
+    if (s->info.stage == MESA_SHADER_FRAGMENT && so->compiler->gen == 8 &&
++       OPT(s, ir3_opt_pair_scans)) {
++      OPT(s, nir_opt_dce);
++      OPT(s, nir_opt_cse);
++      progress = true;
++   }
++   if (s->info.stage == MESA_SHADER_FRAGMENT && so->compiler->gen == 8 &&
+        OPT(s, ir3_opt_scan, 8)) {
+       OPT(s, nir_opt_dce);
+       OPT(s, nir_opt_cse);
+diff --git a/src/freedreno/ir3/ir3_nir_sparse_reductions.h b/src/freedreno/ir3/ir3_nir_sparse_reductions.h
+--- a/src/freedreno/ir3/ir3_nir_sparse_reductions.h
++++ b/src/freedreno/ir3/ir3_nir_sparse_reductions.h
+@@ -2,6 +2,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #pragma once
++
++#include "ir3_nir.h"
+ 
+ /* Group independent range tests. The expensive, side-effect-free work
+  * is still performed once for each hit, in increasing index order. */
+@@ -17,6 +19,8 @@
+       nir_def *sum;
+       nir_alu_instr *combine;
+       nir_def *value;
++      nir_alu_instr *product;
++      nir_def *factor;
+       unsigned slot;
+    } output[8];
+    unsigned count;
+@@ -42,6 +46,108 @@
+    default:
+       return false;
+    }
++}
++
++/* No selected resource may start varying as different lanes advance
++ * to different indices. Accept only a short integer expression over
++ * values that are already uniform at the preheader. */
++static bool
++ir3_scan_fixed(nir_def *v, nir_block *pre, unsigned budget)
++{
++   if (!budget || nir_def_instr_type(v) == nir_instr_type_undef)
++      return false;
++   if (nir_block_dominates(nir_def_block(v), pre))
++      return !nir_def_is_divergent_at_use_block(v, pre);
++   if (nir_def_instr_type(v) == nir_instr_type_load_const)
++      return true;
++   nir_alu_instr *a = nir_def_as_alu_or_null(v);
++   if (!a)
++      return false;
++   switch (a->op) {
++   case nir_op_iadd:
++   case nir_op_imul:
++   case nir_op_ishl:
++   case nir_op_ushr:
++   case nir_op_iand:
++   case nir_op_ior:
++   case nir_op_ixor:
++   case nir_op_ieq:
++   case nir_op_ine:
++   case nir_op_ilt:
++   case nir_op_bcsel:
++   case nir_op_mov:
++   case nir_op_u2u32:
++      break;
++   default:
++      return false;
++   }
++   for (unsigned j = 0; j < nir_op_infos[a->op].num_inputs; ++j)
++      if (!ir3_scan_fixed(a->src[j].src.ssa, pre, budget - 1))
++         return false;
++   return true;
++}
++
++static bool
++ir3_scan_resource(nir_intrinsic_instr *i, nir_block *pre)
++{
++   return i && i->intrinsic == nir_intrinsic_bindless_resource_ir3 &&
++          nir_intrinsic_access(i) == 0 &&
++          ir3_scan_fixed(i->src[0].ssa, pre, 6);
++}
++
++static bool
++ir3_scan_explicit_sample(nir_tex_instr *sample, nir_block *pre)
++{
++   if (sample->op != nir_texop_txl || sample->is_shadow || sample->is_sparse ||
++       sample->texture_non_uniform || sample->sampler_non_uniform ||
++       sample->num_srcs != 4 || nir_tex_instr_has_implicit_derivative(sample))
++      return false;
++   unsigned mask = 0;
++   for (unsigned j = 0; j < sample->num_srcs; ++j) {
++      nir_tex_src *src = &sample->src[j];
++      switch (src->src_type) {
++      case nir_tex_src_texture_handle:
++      case nir_tex_src_sampler_handle:
++         if (!ir3_scan_resource(ir3_bindless_resource(src->src), pre))
++            return false;
++         mask |= src->src_type == nir_tex_src_texture_handle ? 1 : 2;
++         break;
++      case nir_tex_src_coord:
++         mask |= 4;
++         break;
++      case nir_tex_src_lod:
++         mask |= 8;
++         break;
++      default:
++         return false;
++      }
++   }
++   return mask == 15;
++}
++
++/* Keep each originally guarded, immutable vector read inside the hit
++ * branch. The descriptor must be available and uniform before the loop.
++ * The selected index may vary from one lane to the next.
++ */
++static bool
++ir3_scan_read(nir_instr *i, nir_block *pre)
++{
++   if (i->type == nir_instr_type_tex)
++      return ir3_scan_explicit_sample(nir_instr_as_tex(i), pre);
++   if (i->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *l = nir_instr_as_intrinsic(i);
++   if (ir3_scan_resource(l, pre))
++      return true;
++   if (l->intrinsic != nir_intrinsic_load_ssbo || l->def.bit_size != 32 ||
++       l->def.num_components < 2 || l->def.num_components > 4 ||
++       nir_intrinsic_access(l) != (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) ||
++       nir_intrinsic_align(l) < 4)
++      return false;
++   nir_def *handle = l->src[0].ssa;
++   return nir_def_instr_type(handle) != nir_instr_type_undef &&
++          nir_block_dominates(nir_def_block(handle), pre) &&
++          !nir_def_is_divergent_at_use_block(handle, pre);
+ }
+ 
+ static bool
+@@ -122,19 +228,40 @@
+       unsigned slot = a->src[0].src.ssa == &phi->def ? 1 : 0;
+       nir_def *contribution = a->src[slot].src.ssa;
+       if (a->src[1-slot].src.ssa != &phi->def ||
+-          nir_def_instr_type(contribution) != nir_instr_type_phi ||
+-          nir_def_block(contribution) != join || contribution->num_components != 1)
+-         return false;
+-      nir_phi_instr *term = nir_def_as_phi(contribution);
+-      if (!nir_src_is_zero(nir_phi_get_src_from_block(term, empty)->src))
+-         return false;
++          nir_def_block(contribution) != join || contribution->num_components != 1 ||
++          contribution->bit_size != 32)
++         return false;
++
++      /* Accept either the existing zero term or a product of two terms
++       * whose miss values are both literal +0. Never use x*0 == 0.
++       */
++      nir_alu_instr *product = nir_def_as_alu_or_null(contribution);
++      if (product &&
++          (product->op != nir_op_fmul || product->fp_math_ctrl != nir_fp_fast_math ||
++           product->src[0].swizzle[0] || product->src[1].swizzle[0] ||
++           !list_is_singular(&contribution->uses)))
++         return false;
++      nir_def *value[2] = {NULL, NULL};
++      for (unsigned j = 0; j < (product ? 2u : 1u); ++j) {
++         nir_def *input = product ? product->src[j].src.ssa : contribution;
++         if (input->num_components != 1 || input->bit_size != 32 ||
++             nir_def_instr_type(input) != nir_instr_type_phi ||
++             nir_def_block(input) != join)
++            return false;
++         nir_phi_instr *term = nir_def_as_phi(input);
++         if (!nir_src_is_zero(nir_phi_get_src_from_block(term, empty)->src))
++            return false;
++         value[j] = nir_phi_get_src_from_block(term, hit)->src.ssa;
++      }
+       nir_foreach_use_including_if(src, &phi->def) {
+          if (nir_src_is_if(src) || nir_src_use_instr(src) != &a->instr)
+             return false;
+       }
+       p->output[p->count].sum = &phi->def;
+       p->output[p->count].combine = a;
+-      p->output[p->count].value = nir_phi_get_src_from_block(term, hit)->src.ssa;
++      p->output[p->count].value = value[0];
++      p->output[p->count].product = product;
++      p->output[p->count].factor = value[1];
+       p->output[p->count++].slot = slot;
+    }
+    if (p->count < 2)
+@@ -142,6 +269,9 @@
+ 
+    /* Reject side exits, implicit derivatives, convergent operations, and
+     * any source whose ordering or number of reads is observable. */
++   bool weighted = false;
++   for (unsigned j = 0; j < p->count; ++j)
++      weighted |= p->output[j].product != NULL;
+    unsigned tests = 0, reads = 0, cost = 0;
+    nir_foreach_block_in_cf_node(bb, &loop->cf_node) {
+       unsigned depth = 0;
+@@ -152,7 +282,14 @@
+       nir_foreach_instr(i, bb) {
+          if (bb == stop)
+             continue;
+-         if (!ir3_scan_safe(i))
++         if (weighted && i->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *mem = nir_instr_as_intrinsic(i);
++            if (mem->intrinsic == nir_intrinsic_load_global_offset &&
++                (nir_intrinsic_access(mem) & ~ACCESS_CAN_SPECULATE) !=
++                   (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
++               return false;
++         }
++         if (!ir3_scan_safe(i) && !(weighted && bb == hit && ir3_scan_read(i, pre)))
+             return false;
+          if (bb == head) {
+             tests += i->type == nir_instr_type_alu;
+@@ -385,6 +522,231 @@
+    nir_lower_reg_intrinsics_to_ssa_impl(b->impl);
+ }
+ 
++/* Fuse two independent read-only reductions reaching the same uniform
++ * extent under the same guard. Keep both predicates, hit blocks and
++ * per-result arithmetic exactly in their original order. */
++struct ir3_pair_inputs {
++   nir_block *early, *late;
++   unsigned low, high;
++   nir_instr *replay[80];
++   unsigned count, budget;
++};
++static bool
++ir3_pair_collect(nir_src *src, void *data)
++{
++   struct ir3_pair_inputs *a = data;
++   nir_def *v = src->ssa;
++   nir_block *where = nir_def_block(v);
++   if ((where->index >= a->low && where->index <= a->high) ||
++       nir_block_dominates(where, a->early))
++      return true;
++   nir_instr *i = nir_def_instr(v);
++   for (unsigned j = 0; j < a->count; j++)
++      if (i == a->replay[j])
++         return true;
++   if (!a->budget || a->count == ARRAY_SIZE(a->replay) || v->divergent ||
++       !nir_block_dominates(where, a->late))
++      return false;
++   a->budget--;
++   if (i->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
++      if (intr->intrinsic == nir_intrinsic_load_global_offset) {
++         if ((nir_intrinsic_access(intr) & ~ACCESS_IS_SPECULATED) !=
++             (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE))
++            return false;
++      } else if (intr->intrinsic != nir_intrinsic_bindless_resource_ir3) {
++         return false;
++      }
++   } else if (i->type != nir_instr_type_alu && i->type != nir_instr_type_load_const) {
++      return false;
++   }
++   if (!nir_foreach_src(i, ir3_pair_collect, a) || a->count == ARRAY_SIZE(a->replay))
++      return false;
++   a->replay[a->count++] = i;
++   return true;
++}
++
++static bool
++ir3_pair_independent(struct ir3_scan *a, struct ir3_scan *b,
++                     struct ir3_pair_inputs *inputs)
++{
++   nir_cf_node *pa = a->loop->cf_node.parent, *pb = b->loop->cf_node.parent;
++   if (a->limit != b->limit || pa == pb ||
++       pa->type != nir_cf_node_if || pb->type != nir_cf_node_if ||
++       pa->parent != pb->parent || a->count + b->count > 8)
++      return false;
++
++   nir_if *fa = nir_cf_node_as_if(pa), *fb = nir_cf_node_as_if(pb);
++   nir_block *first = nir_loop_predecessor_block(a->loop);
++   nir_block *second = nir_loop_predecessor_block(b->loop);
++   if (fa->condition.ssa != fb->condition.ssa ||
++       first != nir_if_first_then_block(fa) || second != nir_if_first_then_block(fb) ||
++       nir_def_is_divergent_at_use_block(fa->condition.ssa, first))
++      return false;
++
++   /* Only ordered siblings in the same branch. */
++   nir_cf_node *sibling = nir_cf_node_next(pa);
++   while (sibling && sibling != pb)
++      sibling = nir_cf_node_next(sibling);
++   if (!sibling)
++      return false;
++
++   inputs->early = first;
++   inputs->late = second;
++   inputs->low = b->head->index;
++   inputs->high = nir_loop_last_block(b->loop)->index;
++   inputs->budget = 96;
++   nir_function_impl *fn = nir_cf_node_get_function(pa);
++   unsigned end = nir_loop_last_block(a->loop)->index;
++   nir_foreach_block(bb, fn) {
++      if (bb->index <= end || bb->index > inputs->high)
++         continue;
++      if (bb->index < inputs->low) {
++         nir_foreach_instr(i, bb) {
++            if (i->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
++               if (!nir_intrinsic_can_reorder(intr) ||
++                   nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) ||
++                   nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP) ||
++                   (nir_intrinsic_has_access(intr) &&
++                    (nir_intrinsic_access(intr) & (ACCESS_ATOMIC | ACCESS_VOLATILE | ACCESS_COHERENT))))
++                  return false;
++            } else if (i->type == nir_instr_type_jump) {
++               if (nir_instr_as_jump(i)->type != nir_jump_break)
++                  return false;
++               nir_cf_node *parent = bb->cf_node.parent;
++               while (parent && parent->type == nir_cf_node_if)
++                  parent = parent->parent;
++               nir_loop *near = parent && parent->type == nir_cf_node_loop ? nir_cf_node_as_loop(parent) : NULL;
++               if (!near || nir_loop_first_block(near)->index <= end ||
++                   nir_loop_last_block(near)->index >= inputs->low)
++                  return false;
++            } else if (i->type != nir_instr_type_phi && i->type != nir_instr_type_load_const &&
++                       i->type != nir_instr_type_tex && i->type != nir_instr_type_alu &&
++                       i->type != nir_instr_type_undef)
++               return false;
++         }
++      } else {
++         nir_foreach_instr(i, bb)
++            if (!nir_foreach_src(i, ir3_pair_collect, inputs))
++               return false;
++         nir_if *f = nir_block_get_following_if(bb);
++         if (f && !ir3_pair_collect(&f->condition, inputs))
++            return false;
++      }
++   }
++   return true;
++}
++
++/* Keep the guarded operations under the same branch and compute all
++ * accumulator updates including the original miss case. */
++static void
++ir3_pair_body(nir_builder *b, struct ir3_scan *p, struct hash_table *map,
++              nir_def *idx, nir_def **out)
++{
++   for (unsigned j = 0; j < p->count; ++j)
++      _mesa_hash_table_insert(map, p->output[j].sum, nir_load_reg(b, out[j]));
++
++   nir_def *hit = ir3_scan_test(b, p, map, idx);
++   nir_if *branch = nir_push_if(b, hit);
++   ir3_scan_clone(b, map, &p->gate->then_list);
++   nir_pop_if(b, branch);
++
++   nir_block *join = nir_cf_node_as_block(nir_cf_node_next(&p->gate->cf_node));
++   nir_block *yes = nir_if_last_then_block(p->gate);
++   nir_block *no = nir_if_last_else_block(p->gate);
++   nir_foreach_instr(i, join) {
++      if (i->type == nir_instr_type_phi) {
++         nir_phi_instr *phi = nir_instr_as_phi(i);
++         nir_def *a = nir_phi_get_src_from_block(phi, yes)->src.ssa;
++         nir_def *z = nir_phi_get_src_from_block(phi, no)->src.ssa;
++         nir_def *r = nir_if_phi(b, ir3_scan_lookup(map, a), ir3_scan_lookup(map, z));
++         _mesa_hash_table_insert(map, &phi->def, r);
++      } else {
++         nir_builder_instr_insert(b, nir_instr_clone_deep(b->shader, i, map));
++      }
++   }
++   for (unsigned j = 0; j < p->count; ++j)
++      nir_store_reg(b, ir3_scan_lookup(map, &p->output[j].combine->def), out[j]);
++}
++
++static void
++ir3_pair_merge(nir_builder *b, struct ir3_scan *x, struct ir3_scan *y,
++               const struct ir3_pair_inputs *a)
++{
++   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
++   nir_remove_single_src_phis_block(nir_cf_node_as_block(nir_cf_node_next(&x->loop->cf_node)));
++   nir_remove_single_src_phis_block(nir_cf_node_as_block(nir_cf_node_next(&y->loop->cf_node)));
++   b->cursor = nir_before_cf_node(x->loop->cf_node.parent);
++   nir_def *zero = nir_imm_int(b, 0);
++   nir_def *reg[8];
++   for (unsigned j = 0; j < x->count + y->count; j++) {
++      reg[j] = nir_decl_reg(b, 1, 32, 0);
++      nir_store_reg(b, zero, reg[j]);
++   }
++   b->cursor = nir_before_cf_node(&x->loop->cf_node);
++   for (unsigned j = 0; j < a->count; j++)
++      nir_builder_instr_insert(b, nir_instr_clone_deep(b->shader, a->replay[j], map));
++   nir_def *idx = nir_decl_reg(b, 1, 32, 0);
++   nir_store_reg(b, zero, idx);
++   nir_loop *loop = nir_push_loop(b);
++   nir_def *i = nir_load_reg(b, idx);
++   ir3_pair_body(b, x, map, i, reg);
++   ir3_pair_body(b, y, map, i, &reg[x->count]);
++   nir_def *next = nir_iadd_imm(b, i, 1);
++   nir_store_reg(b, next, idx);
++   nir_break_if(b, nir_ieq(b, next, x->limit));
++   nir_pop_loop(b, loop);
++   _mesa_hash_table_destroy(map, NULL);
++   for (unsigned j = 0; j < x->count; j++)
++      nir_def_rewrite_uses(&x->output[j].combine->def, nir_load_reg(b, reg[j]));
++   b->cursor = nir_before_cf_node(&y->loop->cf_node);
++   for (unsigned j = 0; j < y->count; j++)
++      nir_def_rewrite_uses(&y->output[j].combine->def, nir_load_reg(b, reg[x->count + j]));
++   nir_cf_node_remove(&y->loop->cf_node);
++   nir_cf_node_remove(&x->loop->cf_node);
++   nir_progress(true, b->impl, nir_metadata_none);
++   nir_lower_reg_intrinsics_to_ssa_impl(b->impl);
++}
++
++static bool
++ir3_opt_pair_scans(nir_shader *s)
++{
++   if (s->info.stage != MESA_SHADER_FRAGMENT || s->info.writes_memory ||
++       s->info.uses_memory_barrier || s->info.uses_control_barrier ||
++       s->info.fs.uses_discard)
++      return false;
++   nir_foreach_function_impl(impl, s) {
++      nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance |
++                           nir_metadata_divergence);
++      struct ir3_scan earlier[4] = {0};
++      unsigned count = 0;
++      nir_foreach_block(pre, impl) {
++         nir_loop *loop = nir_block_get_following_loop(pre);
++         struct ir3_scan p = {0};
++         if (!loop || !ir3_scan_plan(&p, loop))
++            continue;
++         bool product = false;
++         for (unsigned j = 0; j < p.count; j++)
++            product |= p.output[j].product != NULL;
++         if (!product)
++            continue;
++         for (unsigned j = 0; j < count; j++) {
++            struct ir3_pair_inputs inputs = {0};
++            if (!ir3_pair_independent(&earlier[j], &p, &inputs))
++               continue;
++            nir_builder b = nir_builder_create(impl);
++            ir3_pair_merge(&b, &earlier[j], &p, &inputs);
++            return true;
++         }
++         if (count < ARRAY_SIZE(earlier))
++            earlier[count++] = p;
++      }
++      nir_no_progress(impl);
++   }
++   return false;
++}
++
+ static bool
+ ir3_opt_scan(nir_shader *s, unsigned width)
+ {
+@@ -399,6 +761,11 @@
+             nir_loop *loop = nir_block_get_following_loop(pre);
+             struct ir3_scan p = {0};
+             if (loop && ir3_scan_plan(&p, loop)) {
++               bool weighted = false;
++               for (unsigned j = 0; j < p.count; j++)
++                  weighted |= p.output[j].product != NULL;
++               if (weighted)
++                  continue;
+                nir_builder b = nir_builder_create(impl);
+                if (width >= 4 && width <= 8)
+                   ir3_scan_split(&p);

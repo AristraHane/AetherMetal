@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "translator.h"
+#include "fixed_path.h"
+#include <llvm/ADT/ScopeExit.h>
 #include "builtins.h"
 
 #include <llvm/ADT/PostOrderIterator.h>
@@ -281,7 +283,50 @@ Value Translator::call(const llvm::Function &f, std::vector<Value> arguments) {
     calls.push_back(&f);
     Frame local;
     Frame *outer = std::exchange(frame, &local);
+    const auto oldControl = b.fp_math_ctrl;
+    auto restore = llvm::make_scope_exit([&] {
+        b.fp_math_ctrl = oldControl;
+        frame = outer;
+        calls.pop_back();
+    });
     for (auto &a : f.args()) local[&a] = std::move(arguments.at(a.getArgNo()));
+
+    auto emitBody = [&](const llvm::BasicBlock *bb) {
+        for (auto &i : *bb) {
+            if (isa<llvm::PHINode>(i) || i.isTerminator()) continue;
+            b.fp_math_ctrl = mathControl(i);
+            local[&i] = instruction(i);
+            b.fp_math_ctrl = nir_fp_fast_math;
+        }
+    };
+
+    // A nested arithmetic call may have exactly one possible path. Keep
+    // instruction selection and floating-point control common to both paths.
+    if (outer && entry.stage == shader::Stage::Compute && !key.tile && !key.meshed) {
+        auto literal = [&](const llvm::Argument &a) -> std::optional<uint64_t> {
+            const auto it = local.find(&a);
+            if (it == local.end()) return {};
+            auto *x = it->second.def;
+            if (!x || x->num_components != 1 || x->bit_size != a.getType()->getIntegerBitWidth() ||
+                !nir_def_is_const(x)) return {};
+            return nir_const_value_as_uint(nir_def_as_load_const(x)->value[0], x->bit_size);
+        };
+        if (auto path = fixed_path::find(f, layout, literal)) {
+            (void)type(f.getReturnType());
+            const llvm::BasicBlock *previous = nullptr;
+            for (auto *bb : *path) {
+                // An acyclic path has no back edge. All incoming values
+                // have already been evaluated in the chosen predecessor.
+                for (auto &phi : bb->phis()) {
+                    (void)type(phi.getType());
+                    local[&phi] = get(phi.getIncomingValueForBlock(previous));
+                }
+                emitBody(bb);
+                previous = bb;
+            }
+            return get(cast<llvm::ReturnInst>(path->back()->getTerminator())->getReturnValue());
+        }
+    }
 
     std::unordered_map<const llvm::BasicBlock *, nir_block *> blocks;
     std::unordered_map<const llvm::PHINode *, Leaves> phis;
@@ -303,12 +348,7 @@ Value Translator::call(const llvm::Function &f, std::vector<Value> arguments) {
             unsigned at = 0;
             local[&phi] = take(phi.getType(), leavesOf(phi), at);
         }
-        for (auto &i : *bb) {
-            if (isa<llvm::PHINode>(i) || i.isTerminator()) continue;
-            b.fp_math_ctrl = mathControl(i);
-            local[&i] = instruction(i);
-            b.fp_math_ctrl = nir_fp_fast_math;
-        }
+        emitBody(bb);
         auto *t = bb->getTerminator();
         // Read every incoming value before writing any: one phi of a block may be another's incoming value.
         std::vector<std::pair<Value, const Leaves *>> moves;
@@ -330,8 +370,6 @@ Value Translator::call(const llvm::Function &f, std::vector<Value> arguments) {
     b.cursor = nir_after_block(after);
     unsigned at = 0;
     Value value = returns ? take(f.getReturnType(), result, at) : Value{};
-    frame = outer;
-    calls.pop_back();
     return value;
 }
 

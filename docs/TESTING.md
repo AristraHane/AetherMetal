@@ -75,7 +75,7 @@ game frame rates or compute benchmark scores.
 ### Gen8 driver validation
 
 The 29 December 2026 run on Adreno 840 used the arm64e driver and compiler built from this repository
-through Mesa patch 0050. The system loaded both binaries without profiling. A separate test app used the
+through Mesa patch 0052. The system loaded both binaries without profiling. A separate test app used the
 system Metal device and enabled the optional family and archive probes. Its log contained **173 distinct
 passing cases**, zero failures and zero unsupported cases. Matching names against `tests/app` gives all
 135 graphics cases, including the 26 Metal 4 cases. The remaining 38 checks belong to the external
@@ -91,6 +91,7 @@ Run these checks on the Mac after building the host compiler.
 ```bash
 python3 -B build.py host lab
 JOBS=1 python3 -B tests/metal/compiler/run_render_checks.py
+JOBS=1 python3 -B tests/metal/compiler/run_fixed_path.py
 JOBS=1 python3 -B tests/metal/compiler/run_signed_offsets.py
 JOBS=1 python3 -B tests/metal/compiler/run_arithmetic.py
 JOBS=1 python3 -B tests/metal/compiler/run_simd_copy.py
@@ -128,6 +129,23 @@ The loop exit test builds NIR with signed and unsigned limits, swapped operands,
 different back edges, and Boolean trees with zero, one or two fetches. It checks
 30 accepted rewrites and 96 rejected candidates. The 200 value checks include
 limits at both integer maxima and truth tables for the regrouped branches.
+
+Two independent weighted sums can share a loop counter when their bounds and
+entry conditions match. The compiler preserves the order of each sum and keeps
+each branch guarding its own reads. The paired test accepted 168 examples and
+declined 53. All 16,128 bitwise comparisons passed, and 484,128 checked reads
+stayed in bounds.
+
+Gen8 can dispatch a single wave pair at a time for eligible fragment shaders
+with dense texture sampling. Subgroup size and register allocation stay unchanged.
+The driver excludes loops, framebuffer reads and per-sample shading.
+
+For small compute helpers, the translator can determine a path through the
+function before emitting instructions. It needs a constant integer result at
+every branch on the path. Loops on that path, memory accesses and unknown
+conditions fall back to the general translator. The host test in
+`run_fixed_path.py` passed 20,508 checks. The separate kernel execution tests
+in `test_fixed_calls.py` require the software GPU lab.
 
 ### Compute grid positions
 

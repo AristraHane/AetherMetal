@@ -46,3 +46,5 @@
 0048-ir3-Group-fragment-loop-exit-conditions.patch
 0049-tu-Pack-Gen8-MRT-tiles-and-group-compute-rows.patch
 0050-ir3-Defer-costly-conditions-in-pure-reductions.patch
+0051-ir3-Combine-independent-weighted-fragment-loops.patch
+0052-tu-Tune-wave-pairing-for-texture-heavy-fragments.patch

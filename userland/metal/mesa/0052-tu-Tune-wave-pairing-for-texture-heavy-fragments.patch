@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:00:00 -0500
+Subject: [PATCH] tu: Dispatch smaller wave batches for dense fragment samples
+
+Use the single-pair dispatch mode on eligible Gen8 fragment shaders.
+Keep the existing subgroup width and register allocation. Exclude
+loops, interlocked work, per-sample shading and framebuffer reads.
+---
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2764,11 +2764,28 @@
+             sysval_regs += 2;
+       }
+ 
++      /* Dispatch one wave pair at a time for short, texture-heavy
++       * sequences without loops. Keep the 64-lane subgroup and the
++       * compiler's conservative register allocation.
++       */
++      const auto *wave_info = cs->device->physical_device->info;
++      const bool separate_fs_pairs =
++         CHIP == A8XX && wave_info->props.has_fs_wave_pair_mode &&
++         wave_info->props.has_dual_wave_dispatch && wave_info->threadsize_base == 64 &&
++         fs->type == MESA_SHADER_FRAGMENT && fs->instrlen && !fs->empty &&
++         !fs->info.double_threadsize && fs->info.subgroup_size == 64 &&
++         fs->has_no_side_effects && fs->has_no_ds_effects && !fs->has_barrier &&
++         !fs->sample_shading && !fs->post_depth_coverage && !fs->need_full_quad &&
++         !fs->fs.uses_fbfetch_output && !fs->fs.fbfetch_coherent &&
++         !fs->fs.color_is_dual_source && !fs->pvtmem_size &&
++         fs->info.max_waves > 0 && !fs->info.loops &&
++         fs->info.instrs_per_cat[5] >= 8 &&
++         fs->info.instrs_count <= 32ull * fs->info.instrs_per_cat[5];
+       tu_cs_emit_regs(cs, SP_PS_CNTL_1(CHIP,
+          .sysval_regs_count = sysval_regs,
+          .defer_wave_alloc_dis = true,
+          .evict_buf_mode = 1,
+-         .wave_pair_mode = cs->device->physical_device->info->props.has_fs_wave_pair_mode
++         .wave_pair_mode = wave_info->props.has_fs_wave_pair_mode && !separate_fs_pairs
+                               ? A8XX_WAVE_PAIR_ENABLE
+                               : A8XX_WAVE_PAIR_DISABLE,
+       ));

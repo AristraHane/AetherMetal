@@ -23,7 +23,7 @@ def main():
             '-isystem.cache/ios/mesa/include', '-fsanitize=address,undefined',
             '-fno-sanitize-recover=all', HERE / 'replay_render_offsets.cpp', '-o', out / 'offsets')
         run(out / 'offsets')
-        for name in ('sparse_reductions', 'loop_conditions'):
+        for name in ('sparse_reductions', 'paired_reductions', 'loop_conditions'):
             run('clang', '-std=c11', *flags, *common, '-Wno-unused-function',
                 '-c', HERE / f'replay_{name}.c', '-o', out / 'test.o')
             run('clang++', out / 'test.o', HOST / 'libturnip.a', '-lz', '-o', out / name)
