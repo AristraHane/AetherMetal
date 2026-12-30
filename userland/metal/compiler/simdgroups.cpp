@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "simdgroups.h"
 
+#include <bit>
 #include <functional>
 #include <string_view>
 #include <vector>
@@ -51,6 +52,19 @@ struct Waves {
         switch (i->intrinsic) {
         case nir_intrinsic_load_subgroup_invocation: return member();
         case nir_intrinsic_load_subgroup_size: return nir_imm_int(b, said);
+        case nir_intrinsic_load_subgroup_id: {             // of the simdgroup, and what is only of the wave stays known as such
+            const unsigned shift = std::countr_zero(wave / threads);
+            nir_foreach_use_safe(use, &i->def) {
+                nir_instr *user = nir_src_use_instr(use);
+                if (user->type != nir_instr_type_alu) continue;
+                auto *alu = nir_instr_as_alu(user);
+                if (alu->op != nir_op_ushr || &alu->src[0].src != use || !nir_src_is_const(alu->src[1].src)) continue;
+                const unsigned count = nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) & 31;
+                if (count < shift || alu->def.num_components != 1) continue;
+                nir_def_replace(&alu->def, nir_ushr_imm(b, again(), count - shift));
+            }
+            return nir_ior(b, nir_ishl_imm(b, again(), shift), nir_ushr_imm(b, lane(), std::countr_zero(threads)));
+        }
         case nir_intrinsic_ballot: return nir_pad_vector_imm_int(b, members(x), 0, 4);
         case nir_intrinsic_elect: return nir_ieq(b, nir_find_lsb(b, members(nir_imm_true(b))), member());
         case nir_intrinsic_vote_any: return nir_ine_imm(b, members(x), 0);

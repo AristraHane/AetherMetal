@@ -49,13 +49,14 @@ static void write(Device *d, uint32_t slot, VkDescriptorType type, const VkDescr
 
 bool makeHeap(Device *d) {
     static_assert(shader::firstWindow == emptySlots && shader::windowStart(0));      // where Turnip takes zero for no buffer
-    state(d).heap.touched = shader::windowSlot(shader::windows);
+    state(d).heap.touched = shader::byteWindowSlot(shader::byteWindows);
     if (!grow(d)) return false;
-    for (uint32_t i = 0; i < shader::windows; i++) {
-        const VkDescriptorAddressInfoEXT window = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, .address = shader::windowStart(i),
-                                                   .range = shader::windowBytes};
-        write(d, shader::windowSlot(i), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {.pStorageBuffer = &window});
-    }
+    auto window = [&](uint32_t slot, uint64_t start, uint64_t bytes) {
+        const VkDescriptorAddressInfoEXT info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, .address = start, .range = bytes};
+        write(d, slot, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {.pStorageBuffer = &info});
+    };
+    for (uint32_t i = 0; i < shader::windows; i++) window(shader::windowSlot(i), shader::windowStart(i), shader::windowBytes);
+    for (uint32_t i = 0; i < shader::byteWindows; i++) window(shader::byteWindowSlot(i), shader::byteWindowStart(i), shader::byteWindowBytes);
     return true;
 }
 

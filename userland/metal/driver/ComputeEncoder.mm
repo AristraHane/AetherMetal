@@ -33,7 +33,7 @@
     if (!(self = [super initWithCommandBuffer:commandBuffer])) return nil;
     _owner = commandBuffer;
     _device = commandBuffer->_device;
-    _commands = commandBuffer.commands;
+    _commands = commandBuffer.commandsForKernels;
     _type = type;
     _owner->_hazards.beginEncoder();
     _times = times;
@@ -157,9 +157,19 @@
 
 // ---- dispatching
 
+- (void)rebind __attribute__((objc_direct)) {
+    _bound = nil;
+    _arguments.rewrite();
+}
+// Ahead of everything recorded that is not a dispatch the shelf was told of.
+- (void)clearShelf __attribute__((objc_direct)) {
+    if (_owner->_shelf.finish(_owner)) [self rebind];
+}
+
 // Brings a copy up to date, once: nothing but a dispatch of this encoder that has the rows as a buffer could change them after that.
 - (void)refresh:(AdrenoTexture *)texture written:(bool)written __attribute__((objc_direct)) {
     if (!_copies.add(texture, written)) return;
+    [self clearShelf];
     [texture refreshIn:_commands after:_owner->_hazards];
     _owner->_hazards.beginScope();
     _bound = nil;
@@ -207,6 +217,11 @@
     const shader::Arguments &used = fitting->_kernel.arguments;
 
     _arguments.forEachCopy(used, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { [self refresh:texture written:written]; });
+    Shelf &shelf = _owner->_shelf;
+    const uint32_t *grid = asked.threadsPerGrid[0] ? asked.threadsPerGrid : asked.threadgroups;
+    const uint64_t threads = uint64_t(grid[0]) * grid[1] * grid[2] * (asked.threadsPerGrid[0] ? 1 : uint64_t(size[0]) * size[1] * size[2]);
+    if (indirect || _type != MTLDispatchTypeSerial || !_indirect.entries().empty()) [self clearShelf];
+    else if (shelf.dispatch(_owner, _commands, _pipeline, fitting, _arguments, threads)) [self rebind];
     if (fitting != _bound) {
         vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, fitting->_pipeline);
         _arguments.rewrite();
@@ -240,7 +255,10 @@
         }
     }
     if (_arguments.changed()) {
-        const uint64_t record = _arguments.write(_owner->_upkeep, _bound->_kernel, &_grid, declared, nullptr, 0, &_block);
+        const uint64_t record = shelf.open() ?
+            _arguments.write(_owner->_upkeep, _bound->_kernel, &_grid, declared, nullptr, 0, &_block, nullptr, 0, nullptr,
+                             [&](const BoundBuffer &buffer) { return shelf.address(buffer); }) :
+            _arguments.write(_owner->_upkeep, _bound->_kernel, &_grid, declared, nullptr, 0, &_block);
         vkCmdPushConstants(_commands, _device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
                            sizeof record, &record);
     }
@@ -292,6 +310,7 @@
     if (!_pipeline || !address || address % 4) return [_owner fail:@"invalid indirect thread dispatch"];
     adreno::Device *gpu = _device->_gpu;
     if (!adreno::canPatchCommands(gpu)) return [_owner failWithoutMemoryFor:@"indirect dispatch pipeline"];
+    [self clearShelf];
     AdrenoComputePipeline *kernel = [_pipeline pipelineForCodedTextures:_arguments.coded(_pipeline->_kernel.arguments) in:_owner];
     const uint32_t exact[3] = {uint32_t(_pipeline->_requiredThreads.width), uint32_t(_pipeline->_requiredThreads.height), uint32_t(_pipeline->_requiredThreads.depth)};
     const uint32_t unknown[3] = {};
@@ -362,6 +381,7 @@
     if (commands->_onlyCalls) return [_owner fail:commands->_onlyCalls];
     if (commands->_compute.empty() || NSMaxRange(range) > commands->_list.count) return [_owner fail:@"commands outside of an indirect command buffer"];
     if (!adreno::canPatchCommands(gpu)) return [_owner failWithoutMemoryFor:@"a pipeline"];
+    [self clearShelf];
 
     struct Kernel {
         AdrenoComputePipeline *__unsafe_unretained asked, *__unsafe_unretained pipeline;

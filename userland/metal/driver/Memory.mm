@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Memory.h"
 #import "Heap.h"
+#include "PurgeDelay.h"
 
 #include <mach/mach.h>
 
@@ -16,6 +17,21 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
     case MTLStorageModeShared:
         return limits.cachedMemory && !(options & MTLResourceCPUCacheModeWriteCombined) ? adreno::Storage::Cached : adreno::Storage::Shared;
     }
+}
+
+PurgeDelay &purgeDelay() {
+    static auto &delay = *new PurgeDelay;    // never destroyed: threads may outlive exit()'s destructors
+    return delay;
+}
+
+void flushPurgesLater() {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (purgeDelay().flush([](const void *one) {
+                AdrenoMemory *const __unsafe_unretained memory = (__bridge AdrenoMemory *)one;
+                adreno::setPurgeable(memory->_device->_gpu, memory->_allocation, adreno::Purgeable::Volatile);
+            }))
+            flushPurgesLater();
+    });
 }
 
 }  // namespace
@@ -92,6 +108,7 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
 
 - (void)dealloc {
     if (!_allocation.memory) return;
+    if (_purgeable == MTLPurgeableStateVolatile) purgeDelay().remove((__bridge void *)self);
     adreno::free(_device->_gpu, _allocation);
     if (_surface) CFRelease(_surface);
     else if (!_bytes) _device->_allocatedBytes -= _allocation.bytes;
@@ -103,9 +120,21 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
                   MTLPurgeableStateEmpty - MTLPurgeableStateNonVolatile == int(adreno::Purgeable::Empty));
     // Pages that are not the driver's are never taken away, nor those that the next memoryless texture will use.
     if (_surface || _bytes || _memoryless) return MTLPurgeableStateNonVolatile;
-    if (state == MTLPurgeableStateKeepCurrent) {
-        if (_purgeable != MTLPurgeableStateVolatile) return _purgeable;     // only what is volatile changes by itself
-        state = MTLPurgeableStateVolatile;
+    // Only what is volatile, and has been long enough for the kernel to know, changes by itself.
+    if (state == MTLPurgeableStateKeepCurrent) state = _purgeable;
+    if (state == _purgeable && state != MTLPurgeableStateVolatile && !_givenUp) return state;
+    if (state == MTLPurgeableStateVolatile && _purgeable == MTLPurgeableStateNonVolatile && !_allocation.block) {
+        _purgeable = state;
+        if (purgeDelay().add((__bridge void *)self)) flushPurgesLater();
+        return MTLPurgeableStateNonVolatile;
+    }
+    if (state == MTLPurgeableStateVolatile && purgeDelay().has((__bridge void *)self)) return state;
+    if (_purgeable == MTLPurgeableStateVolatile && state != MTLPurgeableStateVolatile && purgeDelay().remove((__bridge void *)self)) {
+        _purgeable = MTLPurgeableStateNonVolatile;
+        if (state == MTLPurgeableStateNonVolatile) return MTLPurgeableStateVolatile;
+        adreno::setPurgeable(_device->_gpu, _allocation, adreno::Purgeable::Empty);
+        _purgeable = state;
+        return MTLPurgeableStateVolatile;
     }
     const auto before = adreno::setPurgeable(_device->_gpu, _allocation, adreno::Purgeable(state - MTLPurgeableStateNonVolatile));
     // What was empty may still be: only asking again tells.

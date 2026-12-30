@@ -124,12 +124,18 @@ struct Dispatch {
 };
 void dispatch(VkCommandBuffer, const Dispatch &);
 
+// The memory of the GPU itself, which kernels reach by address like any other. From one submission to the next, in a render pass and
+// wherever another submission may come between, it loses what it holds: keepRunning says that none may, until it is told otherwise.
+constexpr uint64_t ownMemory = 0x4000000;
+uint64_t ownMemoryBytes(Device *);
+void keepRunning(VkCommandBuffer, bool);
+
 // Fills the texture of the CodedRows at the address ROWS from their codes, or stores its colours there as codes. The command buffer has
 // another compute pipeline and other push constants afterwards.
 // Of InstanceRows: Instances writes what a build reads, UserIDs adds to the structure what the build left out. WIDTH is the number there
 // are at most. Matrix writes one matrix of three rows of 4 from one of Metal's.
-// Times turns WIDTH timestamps into nanoseconds, given TimeRows. Samples resolves depth and stencil, given SampleRows.
-enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples, Visibility, Serialize, Deserialize, Measure, TileFloat, TileUInt, TileInt, Count };
+// Lines copies memory, given LineRows. Times turns WIDTH timestamps into nanoseconds, given TimeRows. Samples resolves depth and stencil, given SampleRows.
+enum class Conversion : uint8_t { Decode, Encode, Instances, UserIDs, Matrix, Times, Samples, Visibility, Serialize, Deserialize, Measure, TileFloat, TileUInt, TileInt, Lines, Count };
 bool canConvert(Device *);                             // before convert; false when there is no memory for its pipelines
 VkPipeline tileRestore(Device *, VkFormat, uint32_t samples, Conversion);
 void restoreTile(Device *, VkCommandBuffer, VkPipeline, VkImageView, VkRect2D, uint64_t rows);

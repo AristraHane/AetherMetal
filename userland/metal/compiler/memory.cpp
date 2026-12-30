@@ -3,6 +3,7 @@
 // through different types.
 #include "arithmetic.h"
 #include "products.h"
+#include "tiles.h"
 #include "translator.h"
 
 #include <llvm/Analysis/SimplifyQuery.h>
@@ -130,25 +131,14 @@ nir_def *Translator::address(const llvm::GEPOperator &gep) {
     llvm::Type *source = gep.getSourceElementType();
     if (gep.hasAllZeroIndices()) return def(base);
     auto *d = asDeref(def(base));
-    const bool buffer = mode(base) == nir_var_mem_global;
-    // Turnip adds a deref's byte offset to its base as an unsigned 32-bit value. Even an inbounds GEP can
-    // step backwards from a buffer bound at a nonzero offset. Keep such address arithmetic in 64 bits.
-    if (buffer && !llvm::all_of(gep.indices(), [&](const llvm::Use &i) { return nonNegative(i, layout); })) {
-        nir_def *sum = def(base);
-        for (auto it = llvm::gep_type_begin(gep), end = llvm::gep_type_end(gep); it != end; ++it) {
-            uint64_t scale = 1;
-            nir_def *index;
-            if (it.isStruct()) index = nir_imm_int64(&b, layout.getStructLayout(it.getStructType())->getElementOffset(cast<llvm::ConstantInt>(it.getOperand())->getZExtValue()));
-            else {
-                index = nir_i2i64(&b, def(it.getOperand()));
-                scale = it.getSequentialElementStride(layout);
-            }
-            sum = nir_iadd(&b, sum, nir_imul_imm(&b, index, scale));
-        }
-        return sum;
-    }
     auto it = llvm::gep_type_begin(gep);
-    auto index = [&](const llvm::Value *i) { return nir_i2iN(&b, def(i), def(base)->bit_size); };
+    // What LLVM knows to be positive is told apart by its zero extension: see keepSigns().
+    const bool buffer = mode(base) == nir_var_mem_global && def(base)->bit_size == 64;
+    auto index = [&](const llvm::Value *i) {
+        nir_def *n = def(i);
+        if (buffer && !isa<llvm::ConstantInt>(i) && nonNegative(i, layout)) return nir_u2u64(&b, nir_u2u32(&b, n));
+        return nir_i2iN(&b, n, def(base)->bit_size);
+    };
     auto *first = dyn_cast<llvm::ConstantInt>(it.getOperand());
     if (first && first->isZero()) d = deref(base, source);
     else {
@@ -625,11 +615,13 @@ void Translator::lowerMemory() {
     NIR_PASS(_, shader, nir_opt_constant_folding);
     NIR_PASS(_, shader, nir_opt_copy_prop);
     multiplyMatrices(shader);
+    readSources(shader);
     if (const auto packed = shader::Packed::of(key.packed); packed.shift &&
         !packGroups(shader, key.threads, packed.shift, packed.axis, shader::packedStrideOffset, shader::pushConstantBytes))
         throw Refusal("The threadgroups of this function cannot share a wave");
     readParametersAhead();
     readThroughDescriptors();
+    keepSigns();
     mendNumbers(shader);
     orderSums(shader);
     if (entry.stage == shader::Stage::Compute) NIR_PASS(_, shader, nir_opt_gcm, true);                  // branches side by side often work out the same place

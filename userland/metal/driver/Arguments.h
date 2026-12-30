@@ -160,10 +160,15 @@ public:
     void rewrite() { _changed = true; }
 
     // Writes a record and returns its address.
+    struct OwnAddress {
+        uint64_t operator()(const BoundBuffer &buffer) const { return buffer.address; }
+    };
+    template <class AddressOf = OwnAddress>
     uint64_t write(Upkeep &upkeep, const StageInterface &stage, const shader::Grid *_Nullable grid, uint32_t threadgroupStart,
                    const shader::TessellationFactors *_Nullable factors = nullptr, uint64_t meshDraw = 0,
                    const shader::Imageblock *_Nullable imageblock = nullptr,
-                   const uint32_t *_Nullable indices = nullptr, uint32_t indexBytes = 0, void *_Nullable direct = nullptr) {
+                   const uint32_t *_Nullable indices = nullptr, uint32_t indexBytes = 0, void *_Nullable direct = nullptr,
+                   const AddressOf &addressOf = {}) {
         const shader::Arguments &arguments = stage.arguments;
         const uint32_t bytes = arguments.bytes();
         _changed = false;
@@ -172,7 +177,7 @@ public:
         const Slice record = direct ? Slice{direct, 0, VK_NULL_HANDLE, 0} :
                                      upkeep.allocate(indexBytes ? suffix + indexBytes : bytes);
         auto *address = static_cast<uint64_t *>(record.contents);
-        forEachBit(arguments.buffers, [&](unsigned i) { *address++ = _buffers[i].address; });
+        forEachBit(arguments.buffers, [&](unsigned i) { *address++ = addressOf(_buffers[i]); });
         auto *word = reinterpret_cast<uint32_t *>(address);
         for (int half = 0; half < 2; half++)
             forEachBit(arguments.textures[half], [&](unsigned i) {

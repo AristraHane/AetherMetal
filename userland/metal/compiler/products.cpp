@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "simdgroups.h"
+#include "tiles.h"
 #include "compiler/nir/nir_constant_expressions.h"
 
 namespace compiler {
@@ -394,12 +395,13 @@ struct Products {
 
     // What another lane holds costs the more to read, the more lines of threadgroup memory the lanes of a wave reach for: measured on an
     // Adreno 840, in tenths of what one word takes from up to four lines. A word from another thread takes a shuffle.
-    static constexpr unsigned lineBytes = 64, shuffleCost = 11;
+    // What is read from the buffer that it was copied from, see tiles.h, comes from a cache, wherever it is.
+    static constexpr unsigned lineBytes = 64, shuffleCost = 11, sourceCost = 9;
     static unsigned readCost(unsigned words, unsigned lines) { return std::max(words > 2 ? 20u : words > 1 ? 14u : 10u, lines * 10 / 4); }
 
     struct Reads {
         // The bytes that are read behind each address that the lanes have in common, by what they add to it themselves.
-        std::map<std::tuple<nir_def *, unsigned, std::array<uint32_t, 5>>, std::vector<std::pair<uint32_t, uint32_t>>> from;
+        std::map<std::tuple<nir_def *, unsigned, std::array<uint32_t, 5>, bool>, std::vector<std::pair<uint32_t, uint32_t>>> from;
         bool open = false;                             // some address is not known well enough
     };
 
@@ -416,7 +418,7 @@ struct Products {
             const auto rest = withoutConstants(address, constant);
             auto own = *by;
             for (unsigned bit = 0; bit < 5; ++bit) if (other.changed >> bit & 1) own[bit] = 0;
-            reads.from[{rest.def, rest.comp, own}].push_back({constant, constant + s.def->bit_size / 8});
+            reads.from[{rest.def, rest.comp, own, tileOf(nir_intrinsic_access(i)) != 0}].push_back({constant, constant + s.def->bit_size / 8});
             return;
         }
         auto *alu = nir_def_as_alu(s.def);
@@ -438,7 +440,7 @@ struct Products {
                 const uint32_t start = bytes[n].first;
                 uint32_t end = start;
                 for (; n < bytes.size() && bytes[n].second - start <= 16; ++n) end = std::max(end, bytes[n].second);
-                all += readCost(DIV_ROUND_UP(end - start, 4), lines);
+                all += std::get<3>(key) ? sourceCost : readCost(DIV_ROUND_UP(end - start, 4), lines);
             }
         }
         return all;

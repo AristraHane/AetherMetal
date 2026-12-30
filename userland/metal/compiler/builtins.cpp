@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "builtins.h"
+#include "tiles.h"
 
 #include <cmath>
 #include <unordered_map>
@@ -725,7 +726,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
 
         // memory
         {"simdgroup_async_copy_1d", emitSimdCopy}, {"simdgroup_async_copy_2d", emitSimdCopy}, {"wait_simdgroup_events", emitSimdWait},
-        {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
+        {"hold_tile", emitTile}, {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
         {"memcpy", copyMemory<false>}, {"memmove", copyMemory<true>}, {"memset", fillMemory},
 
         // imageblocks
@@ -745,7 +746,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"get_global_id", S("thread_position_in_grid")}, {"get_local_id", S("thread_position_in_threadgroup")}, {"get_group_id", S("threadgroup_position_in_grid")},
         {"get_local_size", S("threads_per_threadgroup")}, {"get_global_size", S("threads_per_grid")}, {"get_num_groups", S("threadgroups_per_grid")},
         {"get_dispatch_threads_per_threadgroup", S("dispatch_threads_per_threadgroup")}, {"get_local_linear_id", S("thread_index_in_threadgroup")},
-        {"get_thread_index_in_simdgroup", S("thread_index_in_simdgroup")}, {"get_simdgroup_index_in_threadgroup", S("simdgroup_index_in_threadgroup")},
+        {"get_thread_index_in_simdgroup", S("thread_index_in_simdgroup")}, {"get_simdgroup_index_in_threadgroup", S("simdgroup_index_in_threadgroup")}, {"get_wave_index_in_threadgroup", S("wave_index_in_threadgroup")},
         {"get_simdgroups_per_threadgroup", S("simdgroups_per_threadgroup")}, {"get_dispatch_simdgroups_per_threadgroup", S("dispatch_simdgroups_per_threadgroup")},
         {"get_thread_index_in_quadgroup", S("thread_index_in_quadgroup")}, {"get_quadgroup_index_in_threadgroup", S("quadgroup_index_in_threadgroup")},
         {"get_quadgroups_per_threadgroup", S("quadgroups_per_threadgroup")}, {"get_simdgroup_size", S("threads_per_simdgroup")},

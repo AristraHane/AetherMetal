@@ -171,6 +171,7 @@ private:
     void lowerMemory();
     void readParametersAhead();
     void readThroughDescriptors();                     // see described.cpp
+    void keepSigns();
     bool readTable(nir_builder *, nir_intrinsic_instr *);
 
     // stage_io.cpp

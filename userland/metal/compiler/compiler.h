@@ -24,6 +24,7 @@ public:
 private:
     struct State;
     explicit Compiler(std::unique_ptr<State>);
+    std::variant<std::vector<uint8_t>, std::string> compile(std::span<const uint8_t> bitcode, const shader::CompileKey &, std::span<const uint8_t> libraries, bool tiles);
     std::unique_ptr<State> state;
 };
 

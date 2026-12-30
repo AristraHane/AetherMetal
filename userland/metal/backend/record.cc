@@ -50,4 +50,16 @@ void dispatch(VkCommandBuffer commands, const Dispatch &work) {
     TU_CALLX(cmd->device, tu_dispatch)(cmd, &info);
 }
 
+uint64_t ownMemoryBytes(Device *d) {
+    // The caches for colours and depth lie behind the tiles, each configuration's elsewhere.
+    const tu_physical_device *device = tu_device_from_handle(d->handle)->physical_device;
+    return std::min(device->config_gmem.depth_ccu_offset, device->config_sysmem.depth_ccu_offset) & ~4095u;
+}
+
+void keepRunning(VkCommandBuffer commands, bool on) {
+    tu_cs *cs = &tu_cmd_buffer_from_handle(commands)->cs;
+    tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 1);
+    tu_cs_emit(cs, CP_SCOPE_CNTL_0(.disable_preemption = on, .scope = INTERRUPTS).value);
+}
+
 }  // namespace adreno

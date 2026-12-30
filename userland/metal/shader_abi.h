@@ -297,6 +297,12 @@ constexpr uint32_t windowShift = 30, windows = 15, firstWindow = 16;
 constexpr uint64_t windowBytes = (uint64_t(4) << windowShift) - 64;
 constexpr uint32_t windowSlot(uint32_t window) { return firstWindow + 2 * window; }
 constexpr uint64_t windowStart(uint32_t window) { return (uint64_t(window) << windowShift) + 64; }
+// The GPU reads nothing from the texels behind the 2^31st, which of bytes are only 2 GiB. Reads of single bytes have windows of their own, closer
+// together, so that at least 1792 MiB of one lie behind an address and 128 MiB ahead of it.
+constexpr uint32_t byteWindowShift = 27, byteWindows = 129, firstByteWindow = firstWindow + 2 * windows;
+constexpr uint64_t byteWindowBytes = (uint64_t(1) << 31) - 64;
+constexpr uint32_t byteWindowSlot(uint32_t window) { return firstByteWindow + 2 * window; }
+constexpr uint64_t byteWindowStart(uint32_t window) { return (uint64_t(window) << byteWindowShift) + 64; }
 
 constexpr uint8_t filterCubic = 2;                     // VK_FILTER_CUBIC_EXT does not fit
 
@@ -341,6 +347,8 @@ struct CompiledStage {
     uint32_t readsApart, writesApart;                  // compute: buffers by index, see BuffersApart
     uint32_t readsAhead, aheadBytes;                   // the same, see LongParameters
     uint32_t asksSize;                                 // compute: it asks for the size of a threadgroup, which nothing here fixes
+    uint32_t sweptBytes;                               // compute: that a thread reads and writes in buffers, where it is a short way through
+                                                       // without loops and gets to memory by its arguments alone; or zero
     uint32_t codeBytes[3];                             // vertex, then tessellation control and evaluation; mesh, then the generated vertex; or the one stage
 };
 

@@ -685,6 +685,7 @@ REFUSED_OBJECT(newFragmentShaderDebugInfo)
     _readsAhead = compiled.readsAhead;
     _aheadBytes = compiled.aheadBytes;
     _asksSize = compiled.asksSize;
+    _sweptBytes = compiled.sweptBytes;
     NSString *problem = linkProblem(descriptor.linkedFunctions) ?: stageProblem(kernel->_output, key);
     checkNames(descriptor.linkedFunctions, compiled);
     if (!problem && !_stage.load(device->_gpu, kernel->_output)) problem = noMemory;

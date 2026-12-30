@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ir3: Run buffer kernels in rows
+
+Dispatch the threads and workgroups of kernels without images in rows
+on Gen8: the tiled order spreads a wave over many cache lines of a
+buffer. Tell NIR that the subgroup id is the same for the whole wave.
+Keep local memory out of ALU operands where an Adreno 840 is known to
+stop for good.
+---
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -3409,6 +3409,10 @@
+       break;
+    }
+ 
++   case nir_intrinsic_as_uniform:
++      dst[0] = ir3_MOV(b, ir3_get_src(ctx, &intr->src[0])[0], TYPE_U32);
++      break;
++
+    case nir_intrinsic_read_first_invocation: {
+       struct ir3_instruction *src = ir3_get_src(ctx, &intr->src[0])[0];
+       dst[0] = ir3_READ_FIRST_MACRO(b, src, 0);
+diff --git a/src/freedreno/ir3/ir3_local.c b/src/freedreno/ir3/ir3_local.c
+--- a/src/freedreno/ir3/ir3_local.c
++++ b/src/freedreno/ir3/ir3_local.c
+@@ -25,6 +25,12 @@
+  *
+  * Local memory instructions run on their own, so a store has to be followed by
+  * a barrier before the ALU may look.
++ *
++ * An Adreno 840 stops for good in loops where ldg, barriers and such operands
++ * come together, whatever they wait for. Loads by way of a descriptor (isam)
++ * are fine there, and so is ldl in place of the operand. It also stops for good
++ * where a shader with barriers and such operands takes more than 32 registers,
++ * even if it takes them in name only.
+  */
+ 
+ static bool
+@@ -56,6 +62,17 @@
+           (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared);
+ }
+ 
++static bool
++loads_global(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++   return op == nir_intrinsic_load_global ||
++          op == nir_intrinsic_load_global_offset;
++}
++
+ #define LOCAL_OPERAND_BYTES (16 * 1024)
+ 
+ /* Whether the ALU can reach all that the load may read. */
+@@ -249,15 +266,28 @@
+    return any;
+ }
+ 
++static bool
++in_loop(nir_block *block)
++{
++   for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
++      if (node->type == nir_cf_node_loop)
++         return true;
++   }
++   return false;
++}
++
+ void
+ ir3_find_local_operands(struct ir3_context *ctx, nir_function_impl *impl)
+ {
+-   bool wanted = false, arrays = false;
++   bool wanted = false, arrays = false, waits = false, global = false;
+ 
+    nir_foreach_block (block, impl) {
++      bool again = in_loop(block);
+       nir_foreach_instr (instr, block) {
+          instr->pass_flags = 0;
+          wanted |= is_operand(instr);
++         waits |= again && awaits_local(instr);
++         global |= again && loads_global(instr);
+          arrays |= instr->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(instr)->intrinsic ==
+                       nir_intrinsic_decl_reg &&
+@@ -266,7 +296,8 @@
+    }
+ 
+    /* The mode changes what relative registers mean, so don't mix the two. */
+-   if (!wanted || arrays || ctx->compiler->gen < 8 ||
++   if (!wanted || arrays || (waits && global) || ctx->compiler->gen < 8 ||
++       ctx->so->shader->cs.no_local_operands ||
+        ctx->so->type != MESA_SHADER_COMPUTE ||
+        !flag_operands(ctx, impl))
+       return;
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -857,6 +857,33 @@
+       nir_metadata_control_flow, NULL);
+ }
+ 
++/* Whether a kernel works on linear memory alone. The tiled order of the
++ * threads in a workgroup (4x4) puts those together that are near in an image;
++ * in a buffer it spreads a wave over as many rows, each a cache line of its
++ * own. Without quads the order cannot be observed.
++ */
++static bool
++ir3_nir_reads_rows(nir_shader *s)
++{
++   if (s->info.derivative_group == DERIVATIVE_GROUP_QUADS)
++      return false;
++
++   nir_foreach_function_impl (impl, s) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type == nir_instr_type_tex)
++               return false;
++            if (instr->type == nir_instr_type_intrinsic &&
++                nir_intrinsic_has_image_dim(nir_instr_as_intrinsic(instr)) &&
++                nir_intrinsic_image_dim(nir_instr_as_intrinsic(instr)) != GLSL_SAMPLER_DIM_BUF)
++               return false;
++         }
++      }
++   }
++
++   return true;
++}
++
+ void
+ ir3_finalize_nir(struct ir3_compiler *compiler,
+                  const struct ir3_shader_nir_options *options,
+@@ -1091,8 +1118,11 @@
+          nir_iadd_imm(b, nir_load_subgroup_size(b), -1));
+    } else if (intr->intrinsic == nir_intrinsic_load_subgroup_id) {
+       shader->cs.force_linear_dispatch = true;
+-      return nir_ishr(b, nir_load_local_invocation_index(b),
+-                      nir_load_subgroup_id_shift_ir3(b));
++      /* The threads run in the order of the index, so all of the wave have the
++       * same id, which the index alone doesn't tell.
++       */
++      return nir_as_uniform(b, nir_ishr(b, nir_load_local_invocation_index(b),
++                                        nir_load_subgroup_id_shift_ir3(b)));
+    } else {
+       assert(intr->intrinsic == nir_intrinsic_load_num_subgroups);
+       /* If the workgroup size is constant,
+@@ -1248,7 +1278,8 @@
+       bool progress = false;
+       NIR_PASS(progress, s, ir3_nir_lower_subgroup_id_cs, shader);
+ 
+-      if (s->info.derivative_group == DERIVATIVE_GROUP_LINEAR)
++      if (s->info.derivative_group == DERIVATIVE_GROUP_LINEAR ||
++          (compiler->gen >= 8 && ir3_nir_reads_rows(s)))
+          shader->cs.force_linear_dispatch = true;
+ 
+       /* ir3_nir_lower_subgroup_id_cs creates extra compute intrinsics which
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -691,6 +691,14 @@
+    if (!compile_variant(shader, v))
+       goto fail;
+ 
++   /* These would never end, see ir3_local.c. */
++   if (v->local_operands && v->has_barrier && v->info.max_reg >= 32) {
++      assert(!shader->cs.no_local_operands);
++      shader->cs.no_local_operands = true;
++      ralloc_free(v);
++      return create_variant(shader, key, write_disasm, mem_ctx);
++   }
++
+    if (needs_binning_variant(v) && !compile_variant(shader, v->binning))
+       goto fail;
+ 
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1061,6 +1061,7 @@
+       struct {
+          unsigned req_local_mem;
+          bool force_linear_dispatch;
++         bool no_local_operands; /* see ir3_local.c */
+       } cs;
+       /* For vertex shaders: */
+       struct {
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10549,8 +10549,15 @@
+                         v->info.max_waves > 0 && v->info.max_waves <= 16;
+       tile_height = tall ? 32 : 16;
+    }
++   unsigned tile_width = 4;
++   /* Threads in rows (linear memory, see ir3_nir_reads_rows): groups in rows too. */
++   if (CHIP == A8XX && num_groups && num_groups[1] > 1 && v->cs.force_linear_dispatch &&
++       !v->cs.round_robin_mode && !v->has_barrier) {
++      tile_width = CLAMP(num_groups[0], 4, 63);
++      tile_height = 1;
++   }
+    return SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0), .threadsize = thrsz_cs,
+-                         .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = 4, .wgtileheight = tile_height);
++                         .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = tile_width, .wgtileheight = tile_height);
+ }
+ 
+ template <chip CHIP>

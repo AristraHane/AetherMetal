@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "compiler.h"
 #include "loops.h"
+#include "convolutions.h"
+#include "tiled_products.h"
+#include "tiles.h"
 #include "machine_code.h"
 
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -23,7 +26,13 @@ std::unique_ptr<Compiler> Compiler::create(std::string &error) try {
     return nullptr;
 }
 
-std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<const uint8_t> bitcode, const shader::CompileKey &key, std::span<const uint8_t> rest) try {
+std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<const uint8_t> bitcode, const shader::CompileKey &key, std::span<const uint8_t> libraries) try {
+    return compile(bitcode, key, libraries, true);
+} catch (const Untiled &) {
+    return compile(bitcode, key, libraries, false);
+}
+
+std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<const uint8_t> bitcode, const shader::CompileKey &key, std::span<const uint8_t> rest, bool tiles) try {
     llvm::LLVMContext context;
     llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data()), bitcode.size());
     auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "function"), context);
@@ -47,6 +56,7 @@ std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<cons
 
     bool asks = false;
     const uint32_t settled = settleSize(entry, key, asks);
+    if (tiles) straightenConvolutions(entry), straightenProducts(entry), readTiles(entry);
     spreadLoops(**module);
     auto [stages, raster, stage] = Translator(entry, **module, key, state->generator.options()).run();
     stage.assumes |= settled;
@@ -63,6 +73,8 @@ std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<cons
     memcpy(reply.data(), &stage, sizeof stage);
     memcpy(reply.data() + sizeof stage, code.data(), code.size());
     return reply;
+} catch (const Untiled &) {
+    throw;
 } catch (const std::exception &e) {
     return std::string(e.what());
 }

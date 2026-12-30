@@ -422,7 +422,15 @@ nir_def *Translator::systemValue(llvm::StringRef kind) {
             if (is("stage_in_grid_size")) region = nir_iadd_imm(&b, region, 3 * sizeof(uint32_t));
             return nir_load_global(&b, 3, 32, region, .align_mul = 4);
         }
+        if (is("wave_index_in_threadgroup")) {         // for convolutions.cpp: of 64 threads that follow each other
+            stage.threadExecutionWidth = simdgroupThreads;
+            return nir_ushr_imm(&b, nir_load_subgroup_id(&b), std::countr_zero(64 / simdgroupThreads));
+        }
         if (is("simdgroup_index_in_threadgroup") && neighbours()) return nir_ushr_imm(&b, nir_as_uniform(&b, systemValue("thread_index_in_threadgroup")), std::countr_zero(simdgroupThreads));
+        if (is("simdgroup_index_in_threadgroup") && required[0]) {
+            sizeHere();                                // of whole threadgroups the threads stand in the waves in order
+            if (stage.assumes & shader::WholeGroups) return nir_as_uniform(&b, unsigned(required[0] * required[1] * required[2]) <= simdgroupThreads ? nir_imm_int(&b, 0) : nir_load_subgroup_id(&b));
+        }
         if (is("simdgroup_index_in_threadgroup")) return nir_as_uniform(&b, nir_udiv(&b, systemValue("thread_index_in_threadgroup"), nir_load_subgroup_size(&b)));
         if (is("simdgroups_per_threadgroup")) return groupsIn(&b, sizeHere(), nir_load_subgroup_size(&b));
         if (is("dispatch_simdgroups_per_threadgroup")) return groupsIn(&b, nir_load_workgroup_size(&b), nir_load_subgroup_size(&b));

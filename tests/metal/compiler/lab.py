@@ -43,7 +43,7 @@ class CompiledStage(c.Structure):
                 ('readsAttachments', c.c_uint8), ('writesAttachments', c.c_uint8), ('flags', c.c_uint8), ('ordered', c.c_uint8), ('imageblockBytes', c.c_uint32),
                 ('vertexAttributes', c.c_uint32), ('floatAttributes', c.c_uint32), ('varyings', c.c_uint32 * 32), ('mesh', MeshShape), ('encodedDraws', c.c_uint32),
                 ('tableFunctions', c.c_uint32 * 32), ('assumes', c.c_uint32), ('readsApart', c.c_uint32), ('writesApart', c.c_uint32),
-                ('readsAhead', c.c_uint32), ('aheadBytes', c.c_uint32), ('asksSize', c.c_uint32), ('codeBytes', c.c_uint32 * 3)]
+                ('readsAhead', c.c_uint32), ('aheadBytes', c.c_uint32), ('asksSize', c.c_uint32), ('sweptBytes', c.c_uint32), ('codeBytes', c.c_uint32 * 3)]
 
 
 class Draw(c.Structure):

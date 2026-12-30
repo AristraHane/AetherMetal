@@ -83,6 +83,11 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (id<MTLDevice>)device { return _device; }
 
 - (VkCommandBuffer)commands {
+    _shelf.finish(self);
+    return self.commandsForKernels;
+}
+
+- (VkCommandBuffer)commandsForKernels {
     if (_segments.empty() || !_segments.back().signals.empty()) _segments.emplace_back();
     VkCommandBuffer &commands = _segments.back().commands;
     if (commands) return commands;
@@ -113,6 +118,8 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 - (void)setProtectionOptions:(NSUInteger)options {}
 
 - (void)takeWorkOf:(AdrenoCommandBuffer *)recorded {
+    _shelf.finish(self);
+    recorded->_shelf.finish(recorded);
     auto &work = recorded->_segments;
     if (!_segments.empty() && !work.empty() && !_segments.back().commands && _segments.back().signals.empty()) {
         // What this one waits for already, it waits for in front of the work.
@@ -139,6 +146,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 }
 
 - (void)close {
+    _shelf.finish(self);
     VkCommandBuffer last = VK_NULL_HANDLE;
     for (const Segment &segment : _segments)
         if (segment.commands) last = segment.commands;
@@ -254,11 +262,13 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 // ---- events and fences
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    _shelf.finish(self);
     if (_segments.empty() || _segments.back().commands || !_segments.back().signals.empty()) _segments.emplace_back();
     _segments.back().waits.push_back({((AdrenoEvent *)event)->_event, value});
     _upkeep.retain((id)event);
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    _shelf.finish(self);
     if (_segments.empty()) _segments.emplace_back();
     _segments.back().signals.push_back({((AdrenoEvent *)event)->_event, value});
     _upkeep.retain((id)event);

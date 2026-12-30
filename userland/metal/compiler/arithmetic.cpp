@@ -9,6 +9,11 @@ namespace compiler {
 
 namespace {
 
+nir_alu_instr *asOperation(nir_def *def) {
+    auto *from = nir_def_instr(def);
+    return from->type == nir_instr_type_alu ? nir_instr_as_alu(from) : nullptr;
+}
+
 constexpr unsigned fixedAccess = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
 // ---- words
@@ -86,6 +91,73 @@ bool mendWord(nir_builder *b, nir_alu_instr *alu, void *) {
     b->cursor = nir_before_instr(&alu->instr);
     nir_def *whole = nir_mov_scalar(b, p.source);
     nir_def_replace(&alu->def, p.mask == ones(alu->def.bit_size) ? whole : nir_iand_imm(b, whole, p.mask));
+    return true;
+}
+
+// ---- exponentials
+
+struct Factors { nir_def *value; float constant; };
+
+nir_def *single(nir_alu_instr *alu, unsigned n) { return alu->src[n].src.ssa->num_components == 1 ? alu->src[n].src.ssa : nullptr; }
+
+bool isOperation(nir_def *def, nir_op op, nir_def *(&sources)[2]) {
+    auto *alu = def && def->num_components == 1 && def->bit_size == 32 ? asOperation(def) : nullptr;
+    if (!alu || alu->op != op) return false;
+    for (unsigned i = 0; i < nir_op_infos[op].num_inputs && i < 2; ++i)
+        if (!(sources[i] = single(alu, i))) return false;
+    return true;
+}
+
+bool isScaled(nir_def *def, Factors &f) {
+    nir_def *s[2];
+    if (!isOperation(def, nir_op_fmul, s)) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto *constant = nir_def_instr(s[i]);
+        if (constant->type != nir_instr_type_load_const) continue;
+        f = {s[1 - i], nir_instr_as_load_const(constant)->value[0].f32};
+        return true;
+    }
+    return false;
+}
+
+// Metal's exact exp(x) is e = exp2(y), y = x * log2(e), and then e + e * (what y has lost) * ln(2), or e itself where that is not a number.
+// The loss is the constant's, x * LOW, and that of the product, x * log2(e) - y, which takes a fused multiplication to see. This GPU has
+// none, so that part is 0, or not a number for an infinite x. The one other way to get no number is 0 - 0 * infinity, for a large negative x.
+bool mendExponential(nir_builder *b, nir_alu_instr *alu, void *) {
+    if (alu->op != nir_op_bcsel || alu->def.num_components != 1 || alu->def.bit_size != 32) return false;
+    nir_def *asked = single(alu, 0), *e = single(alu, 1), *r = single(alu, 2);
+    if (!asked || !e || !r) return false;
+    auto constant = [](nir_def *def, uint32_t value) {
+        auto *from = nir_def_instr(def);
+        return from->type == nir_instr_type_load_const && nir_instr_as_load_const(from)->value[0].u32 == value;
+    };
+    auto *compare = asOperation(asked);
+    if (!compare || compare->op != nir_op_ult || !single(compare, 0) || !single(compare, 1) || !constant(single(compare, 0), 0x7f800000)) return false;
+    nir_def *s[2], *product = nullptr, *lost = nullptr, *y[2], *none = nullptr;
+    if (!isOperation(single(compare, 1), nir_op_iand, s) || !((s[0] == r && constant(s[1], 0x7fffffff)) || (s[1] == r && constant(s[0], 0x7fffffff)))) return false;
+    if (!isOperation(r, nir_op_fadd, s) || (s[0] != e && s[1] != e)) return false;
+    product = s[0] == e ? s[1] : s[0];
+    if (!isOperation(product, nir_op_fmul, s) || (s[0] != e && s[1] != e)) return false;
+    lost = s[0] == e ? s[1] : s[0];
+    Factors all, low, high;
+    if (!isScaled(lost, all) || !isOperation(e, nir_op_fexp2, y) || !isScaled(y[0], high) || !isOperation(all.value, nir_op_fadd, s)) return false;
+    bool found = false;
+    for (unsigned i = 0; i < 2 && !found; ++i) {
+        found = isScaled(s[i], low) && low.value == high.value && s[i] != y[0];
+        none = s[1 - i];
+    }
+    if (!found || !(low.constant > 0) || !(all.constant > 0) || !(high.constant > 0) || !(high.constant < 2)) return false;
+    // The bound below may only matter where e is 0.
+    if (high.constant < 256.0 * low.constant * all.constant) return false;
+    nir_def *negated[2];
+    if (!isOperation(none, nir_op_fadd, s)) return false;
+    if (!(s[0] == y[0] && isOperation(s[1], nir_op_fneg, negated) && negated[0] == y[0]) &&
+        !(s[1] == y[0] && isOperation(s[0], nir_op_fneg, negated) && negated[0] == y[0])) return false;
+    b->cursor = nir_before_instr(&alu->instr);
+    b->fp_math_ctrl = asOperation(r)->fp_math_ctrl;
+    nir_def *loss = nir_fmax(b, nir_fmul_imm(b, nir_fmul_imm(b, low.value, low.constant), all.constant), nir_imm_float(b, -1));
+    nir_def_replace(&alu->def, nir_fadd(b, nir_fmul(b, e, loss), e));
+    b->fp_math_ctrl = 0;
     return true;
 }
 
@@ -204,6 +276,8 @@ bool sameForAll(nir_def *value, int &steps) {
 void mendNumbers(nir_shader *shader) {
     bool progress = false;
     NIR_PASS(progress, shader, nir_shader_alu_pass, mendWord, nir_metadata_control_flow, nullptr);
+    if (progress) clean(shader);
+    NIR_PASS(progress, shader, nir_shader_alu_pass, mendExponential, nir_metadata_control_flow, nullptr);
     if (progress) clean(shader);
 }
 

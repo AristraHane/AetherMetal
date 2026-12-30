@@ -8,6 +8,7 @@
 #include "command_steps.h"
 #include "mesh_steps.h"
 #include "instance_rows.h"
+#include "line_rows.h"
 #include "sample_rows.h"
 #include "time_rows.h"
 #include "bvh/tu_bvh_defines.h"
@@ -614,6 +615,19 @@ static_assert(sizeof(struct tu_instance_descriptor) == shader::instanceStride &&
               offsetof(struct tu_instance_descriptor, bvh_offset) == shader::instanceNodesOffset &&
               offsetof(struct tu_accel_struct_header, padding) == shader::sideTableOffset);
 
+void copyLines(const Rows &rows) {
+    using adreno::LineRows;
+    nir_builder *b = rows.b;
+    nir_def *line = nir_iadd(b, nir_imul_imm(b, nir_channel(b, rows.at, 1), LineRows::lineRow), nir_channel(b, rows.at, 0));
+    nir_push_if(b, nir_ult(b, line, rows.word(offsetof(LineRows, lines))));
+    nir_def *offset = nir_u2u64(b, nir_imul_imm(b, line, LineRows::line));
+    nir_def *from = nir_iadd(b, rows.address(offsetof(LineRows, from)), offset), *to = nir_iadd(b, rows.address(offsetof(LineRows, to)), offset);
+    nir_def *part[LineRows::line / 16];
+    for (unsigned i = 0; i < std::size(part); i++) part[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, from, 16 * i), .align_mul = 16);
+    for (unsigned i = 0; i < std::size(part); i++) nir_store_global(b, part[i], nir_iadd_imm(b, to, 16 * i), .align_mul = 16);
+    nir_pop_if(b, nullptr);
+}
+
 nir_shader *conversion(const nir_shader_compiler_options *options, void (*convert)(const Rows &)) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "conversion");
     b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = adreno::conversionThreads;
@@ -905,7 +919,7 @@ int main() {
            patching);
     void (*const conversions[])(const Rows &) = {decode, encode, convertInstances, keepUserIDs, convertMatrix, convertTimes,
                                                          resolveSamples, accumulateVisibility, serializeBVH, deserializeBVH, measureBVH,
-                                                         readTileFloat, readTileUInt, readTileInt};        // by adreno::Conversion
+                                                         readTileFloat, readTileUInt, readTileInt, copyLines};        // by adreno::Conversion
     size_t conversionSizes[std::size(conversions)];
     for (unsigned i = 0; i < std::size(conversions); i++)
         if (!(conversionSizes[i] = printCompute(compiler, "adreno_conversion", i, conversion(nirOptions, conversions[i]))))

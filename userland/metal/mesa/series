@@ -48,3 +48,5 @@
 0050-ir3-Defer-costly-conditions-in-pure-reductions.patch
 0051-ir3-Combine-independent-weighted-fragment-loops.patch
 0052-tu-Tune-wave-pairing-for-texture-heavy-fragments.patch
+0053-ir3-Run-buffer-kernels-in-rows.patch
+0054-ir3-Regroup-integer-sums-and-products.patch

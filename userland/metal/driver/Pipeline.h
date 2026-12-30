@@ -96,8 +96,9 @@ struct MeshStage {
     MTL4PipelineStageDynamicLinkingDescriptor *_Nullable _linking4;
     MTLSize _requiredThreads;                          // zero: whatever a dispatch asks for
     uint32_t _threadgroupBytes;                        // that the function declares itself
-    uint32_t _assumes, _readsApart, _writesApart, _readsAhead, _aheadBytes;                      // see CompiledStage
+    uint32_t _assumes, _readsApart, _writesApart, _readsAhead, _aheadBytes, _sweptBytes;                      // see CompiledStage
     uint8_t _packed;                                   // see shader::Packed
+    std::atomic<uint32_t> _runLength;                  // dispatches in a row over the same buffers, the last time; see Shelf
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device
                              descriptor:(MTLComputePipelineDescriptor *)descriptor

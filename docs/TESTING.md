@@ -74,11 +74,11 @@ game frame rates or compute benchmark scores.
 
 ### Gen8 driver validation
 
-The 29 December 2026 run on Adreno 840 used the arm64e driver and compiler built from this repository
-through Mesa patch 0052. The system loaded both binaries without profiling. A separate test app used the
-system Metal device and enabled the optional family and archive probes. Its log contained **173 distinct
+The 30 December 2026 run on Adreno 840 used the arm64e driver and compiler built from this repository
+through Mesa patch 0054. The system loaded both binaries without profiling. A separate test app used the
+system Metal device and enabled the optional family and archive probes. Its log contained **179 distinct
 passing cases**, zero failures and zero unsupported cases. Matching names against `tests/app` gives all
-135 graphics cases, including the 26 Metal 4 cases. The remaining 38 checks belong to the external
+135 graphics cases, including the 26 Metal 4 cases. The remaining 44 checks belong to the external
 harness. The counts overlap and should not be added together.
 
 The device reported no rejected GPU memory accesses during those tests. A longer third-party 3D workload
@@ -146,6 +146,36 @@ every branch on the path. Loops on that path, memory accesses and unknown
 conditions fall back to the general translator. The host test in
 `run_fixed_path.py` passed 20,508 checks. The separate kernel execution tests
 in `test_fixed_calls.py` require the software GPU lab.
+
+### Compute kernels and buffer reads
+
+Kernels written for Apple's matrix instructions often copy tiles of a buffer to threadgroup
+memory first. On Adreno the copy and its barriers can cost more than the arithmetic. Three
+changes in the compiler address this:
+
+- Reads of threadgroup memory that only holds copies made by `simdgroup_async_copy` go to
+  the source buffer.
+- Large matrix products compute a block of the result per thread and read four values at once.
+- 3 × 3 convolutions written with the Winograd method add up their result directly.
+
+The last two replace a whole function. Before doing so the compiler interprets the original
+on random inputs and keeps it unless the results match what the replacement computes.
+The direct sums round differently from the original order of operations.
+
+On one Adreno 840 the convolutions in a third-party inference workload ran 2.9 times as fast,
+and its matrix products had 66% to 80% more throughput. Other kernels may see no change.
+
+Mesa patch 0053 dispatches buffer-only kernels in rows on Gen8, so a wave stays within fewer
+cache lines. Patch 0054 regroups integer sums and products. Integer arithmetic wraps, so the
+results are exact.
+
+When a kernel runs many times in a row over the same few buffers, the driver can keep them in
+the GPU's tile memory for the length of the run. It copies written buffers back before
+any other work sees them. An iterative fluid workload gained 45%.
+
+Metal Performance Shaders marks cached heaps volatile and nonvolatile around each command buffer.
+The driver now tells the kernel only about memory that stays volatile for a full period.
+`tests/host.sh` covers the bookkeeping, including memory that is released while it waits.
 
 ### Compute grid positions
 

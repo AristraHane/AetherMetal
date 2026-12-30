@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aristra <121995405+AristraHane@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 10:00:00 -0500
+Subject: [PATCH] ir3: Regroup integer sums and products
+
+Distribute products over sums whose factor and offset are the same for
+all threads, move uniform terms to the uniform side, and accumulate
+sums that a loop repeats, so that the preamble can take more and the
+rest is shared. Integers wrap: all of it is exact.
+---
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1855,6 +1855,42 @@
+       progress = false;
+    }
+ 
++   /* Group what is the same for all threads, and what several sums or products
++    * have in common, before the preamble takes the former.
++    */
++   if (so->compiler->gen == 8) {
++      bool changed = false;
++
++      /* The algebraic rules would join the products again: nothing but the
++       * removal of what is there twice until the preamble has its share.
++       */
++      for (unsigned i = 0; i < 4 && OPT(s, ir3_nir_opt_distribute); i++) {
++         OPT(s, nir_opt_copy_prop);
++         OPT(s, nir_opt_dce);
++         OPT(s, nir_opt_cse);
++         changed = true;
++      }
++      for (unsigned i = 0; i < 4 && OPT(s, ir3_nir_opt_absorb); i++) {
++         OPT(s, nir_opt_copy_prop);
++         OPT(s, nir_opt_dce);
++         OPT(s, nir_opt_cse);
++         changed = true;
++      }
++      if (OPT(s, ir3_nir_opt_accumulate)) {
++         OPT(s, nir_opt_copy_prop);
++         OPT(s, nir_opt_dce);
++         OPT(s, nir_opt_cse);
++         changed = true;
++      }
++      if (changed) {
++         OPT(s, nir_opt_copy_prop);
++         OPT(s, nir_opt_dce);
++         OPT(s, nir_opt_cse);
++         OPT(s, nir_opt_constant_folding);
++         progress = true;
++      }
++   }
++
+    /* Do the preamble before analysing UBO ranges, because it's usually
+     * higher-value and because it can result in eliminating some indirect UBO
+     * accesses where otherwise we'd have to push the whole range. However we
+diff --git a/src/freedreno/ir3/ir3_nir.h b/src/freedreno/ir3/ir3_nir.h
+--- a/src/freedreno/ir3/ir3_nir.h
++++ b/src/freedreno/ir3/ir3_nir.h
+@@ -111,6 +111,9 @@
+ nir_def **ir3_nir_get_preamble_defs(nir_shader *nir,
+                                     const struct ir3_const_state *const_state);
+ bool ir3_nir_fixup_load_const_ir3(nir_shader *nir);
++bool ir3_nir_opt_distribute(nir_shader *shader);
++bool ir3_nir_opt_absorb(nir_shader *shader);
++bool ir3_nir_opt_accumulate(nir_shader *shader);
+ bool ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v);
+ bool ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v);
+ bool ir3_nir_lower_preamble(nir_shader *nir, struct ir3_shader_variant *v);
+diff --git a/src/freedreno/ir3/ir3_nir_opt_distribute.c b/src/freedreno/ir3/ir3_nir_opt_distribute.c
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/ir3/ir3_nir_opt_distribute.c
+@@ -0,0 +1,451 @@
++/*
++ * Copyright (c) 2026 @hane.fly
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "util/hash_table.h"
++#include "ir3_nir.h"
++
++/* A 32-bit integer multiplication takes three instructions here.  Addresses
++ * are full of (x + a) * stride, (x + b) * stride, … where a, b and the stride
++ * are the same for all threads: x * stride + a * stride has the last product
++ * in the preamble, shares the first one between all of them, and leaves a sum
++ * that can join the offsets that follow it.
++ *
++ * Likewise a sum x + a that is only added to, or compared for equality with,
++ * what is the same for all threads: a moves over to that side.
++ *
++ * All of this is exact: integers wrap.
++ */
++
++struct product {
++   nir_scalar shared; /* x */
++   nir_scalar offset; /* a: the same for all threads */
++   nir_scalar factor; /* the same for all threads */
++   bool sum;          /* x + a, not x alone */
++};
++
++struct key {
++   uint32_t shared, factor;
++   uint8_t shared_comp, factor_comp;
++   uint16_t zero;
++};
++
++static uint32_t
++key_hash(const void *key)
++{
++   return _mesa_hash_data(key, sizeof(struct key));
++}
++
++static bool
++key_equal(const void *a, const void *b)
++{
++   return !memcmp(a, b, sizeof(struct key));
++}
++
++static bool
++same_for_all(nir_scalar s)
++{
++   return nir_scalar_is_const(s) || !s.def->divergent;
++}
++
++/* x + a, also as x | a where they have no bit in common */
++static bool
++is_sum(nir_scalar s)
++{
++   if (!nir_scalar_is_alu(s))
++      return false;
++   if (nir_scalar_alu_op(s) == nir_op_iadd)
++      return true;
++   if (nir_scalar_alu_op(s) != nir_op_ior)
++      return false;
++
++   nir_scalar high = nir_scalar_chase_alu_src(s, 0);
++   nir_scalar low = nir_scalar_chase_alu_src(s, 1);
++
++   if (nir_scalar_is_const(high))
++      SWAP(high, low);
++   if (!nir_scalar_is_const(low) || !nir_scalar_is_alu(high) ||
++       nir_scalar_alu_op(high) != nir_op_ishl)
++      return false;
++
++   nir_scalar by = nir_scalar_chase_alu_src(high, 1);
++
++   return nir_scalar_is_const(by) && nir_scalar_as_uint(by) < 32 &&
++          nir_scalar_as_uint(low) < 1ull << nir_scalar_as_uint(by);
++}
++
++static bool
++match(nir_alu_instr *alu, struct product *p)
++{
++   if (alu->op != nir_op_imul || alu->def.bit_size != 32 ||
++       alu->def.num_components != 1)
++      return false;
++
++   nir_scalar root = nir_get_scalar(&alu->def, 0);
++   nir_scalar x = nir_scalar_chase_alu_src(root, 0);
++
++   p->factor = nir_scalar_chase_alu_src(root, 1);
++   if (same_for_all(x))
++      SWAP(x, p->factor);
++   if (same_for_all(x) || !same_for_all(p->factor))
++      return false;
++
++   p->shared = x;
++   p->sum = false;
++   if (is_sum(x)) {
++      nir_scalar a = nir_scalar_chase_alu_src(x, 0);
++      nir_scalar b = nir_scalar_chase_alu_src(x, 1);
++
++      if (same_for_all(a))
++         SWAP(a, b);
++      if (!same_for_all(a) && same_for_all(b)) {
++         p->shared = a;
++         p->offset = b;
++         p->sum = true;
++      }
++   }
++   return true;
++}
++
++static struct key
++key_of(const struct product *p)
++{
++   return (struct key){
++      .shared = p->shared.def->index,
++      .factor = p->factor.def->index,
++      .shared_comp = p->shared.comp,
++      .factor_comp = p->factor.comp,
++   };
++}
++
++static bool
++count(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   struct hash_table *uses = data;
++   struct product p;
++
++   if (match(alu, &p)) {
++      struct key key = key_of(&p);
++      struct hash_entry *entry = _mesa_hash_table_search(uses, &key);
++
++      if (entry)
++         entry->data = (void *)((uintptr_t)entry->data + 1);
++      else
++         _mesa_hash_table_insert(uses, ralloc_memdup(uses, &key, sizeof(key)),
++                                 (void *)(uintptr_t)1);
++   }
++   return false;
++}
++
++static bool
++distribute(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   struct hash_table *uses = data;
++   struct product p;
++
++   if (!match(alu, &p) || !p.sum)
++      return false;
++
++   struct key key = key_of(&p);
++   struct hash_entry *entry = _mesa_hash_table_search(uses, &key);
++
++   /* A sum that is needed for something else too stays: the product then has to
++    * be shared, or this is one more addition.
++    */
++   nir_scalar root = nir_get_scalar(&alu->def, 0);
++   nir_scalar x = nir_scalar_chase_alu_src(root, 0);
++
++   if (x.def == p.factor.def)
++      x = nir_scalar_chase_alu_src(root, 1);
++   if (!(entry && (uintptr_t)entry->data > 1) &&
++       !list_is_singular(&x.def->uses))
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++
++   nir_def *factor = nir_mov_scalar(b, p.factor);
++   nir_def *product = nir_imul(b, nir_mov_scalar(b, p.shared), factor);
++   nir_def *rest = nir_imul(b, nir_mov_scalar(b, p.offset), factor);
++
++   nir_def_replace(&alu->def, nir_iadd(b, product, rest));
++   return true;
++}
++
++/* Whether the preamble can compute S: not so the number of the workgroup,
++ * which is the same for all threads too.
++ */
++static bool
++in_preamble(nir_scalar s, unsigned depth)
++{
++   if (nir_scalar_is_const(s))
++      return true;
++   if (!depth)
++      return false;
++   if (nir_scalar_is_alu(s)) {
++      for (unsigned i = 0; i < nir_op_infos[nir_scalar_alu_op(s)].num_inputs; i++) {
++         if (nir_op_infos[nir_scalar_alu_op(s)].input_sizes[i] ||
++             !in_preamble(nir_scalar_chase_alu_src(s, i), depth - 1))
++            return false;
++      }
++      return !nir_op_infos[nir_scalar_alu_op(s)].output_size;
++   }
++   if (!nir_scalar_is_intrinsic(s))
++      return false;
++   switch (nir_scalar_intrinsic_op(s)) {
++   case nir_intrinsic_load_uniform:
++   case nir_intrinsic_load_const_ir3:
++   case nir_intrinsic_load_push_constant:
++   case nir_intrinsic_load_ubo:
++   case nir_intrinsic_load_ubo_vec4:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static nir_loop *
++loop_of(nir_block *block)
++{
++   for (nir_cf_node *node = &block->cf_node; node; node = node->parent) {
++      if (node->type == nir_cf_node_loop)
++         return nir_cf_node_as_loop(node);
++   }
++   return NULL;
++}
++
++/* Whether USER adds something that is the same for all threads to DEF, or
++ * compares the two: then what DEF adds can move to the other side.
++ */
++static bool
++moves_to(nir_alu_instr *user, nir_def *def)
++{
++   if ((user->op != nir_op_iadd && user->op != nir_op_ieq &&
++        user->op != nir_op_ine) || user->def.num_components != 1)
++      return false;
++
++   nir_scalar root = nir_get_scalar(&user->def, 0);
++   nir_scalar a = nir_scalar_chase_alu_src(root, 0);
++   nir_scalar b = nir_scalar_chase_alu_src(root, 1);
++
++   return (a.def == def) != (b.def == def) &&
++          same_for_all(a.def == def ? b : a);
++}
++
++static nir_cursor
++behind(nir_def *def)
++{
++   return nir_def_instr(def)->type == nir_instr_type_phi ? nir_after_phis(nir_def_block(def))
++                              : nir_after_def(def);
++}
++
++/* Behind whichever of the two values comes last: outside of the loop that USER
++ * is in, if both are.
++ */
++static nir_cursor
++after_both(nir_scalar a, nir_scalar b, nir_instr *user)
++{
++   nir_block *block_a = nir_def_block(a.def), *block_b = nir_def_block(b.def);
++
++   if (nir_scalar_is_const(a))
++      return behind(b.def);
++   if (nir_scalar_is_const(b))
++      return behind(a.def);
++   if (block_a != block_b && nir_block_dominates(block_a, block_b))
++      return behind(b.def);
++   if (block_a != block_b && nir_block_dominates(block_b, block_a))
++      return behind(a.def);
++   return nir_before_instr(user);
++}
++
++/* Constants may be defined behind the cursor. */
++static nir_def *
++value_at(nir_builder *b, nir_scalar s)
++{
++   return nir_scalar_is_const(s) ? nir_imm_int(b, nir_scalar_as_int(s))
++                                 : nir_mov_scalar(b, s);
++}
++
++static bool
++absorb(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   if ((alu->op != nir_op_iadd && alu->op != nir_op_ieq &&
++        alu->op != nir_op_ine) || alu->def.num_components != 1)
++      return false;
++
++   nir_scalar sum = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0);
++   nir_scalar other = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1);
++
++   if (same_for_all(sum))
++      SWAP(sum, other);
++   if (same_for_all(sum) || !same_for_all(other) || !nir_scalar_is_alu(sum) ||
++       nir_scalar_alu_op(sum) != nir_op_iadd || sum.def->bit_size != 32 ||
++       sum.def->num_components != 1)
++      return false;
++
++   nir_scalar x = nir_scalar_chase_alu_src(sum, 0);
++   nir_scalar a = nir_scalar_chase_alu_src(sum, 1);
++
++   if (same_for_all(x))
++      SWAP(x, a);
++   if (same_for_all(x) || !same_for_all(a))
++      return false;
++
++   /* Else the sum stays, and this is one more operation. */
++   nir_foreach_use_including_if(use, sum.def) {
++      if (nir_src_is_if(use) ||
++          nir_src_use_instr(use)->type != nir_instr_type_alu ||
++          !moves_to(nir_instr_as_alu(nir_src_use_instr(use)), sum.def))
++         return false;
++   }
++
++   b->cursor = after_both(a, other, &alu->instr);
++   if (!list_is_singular(&sum.def->uses) &&
++       !(in_preamble(a, 6) && in_preamble(other, 6)) &&
++       loop_of(nir_cursor_current_block(b->cursor)) ==
++          loop_of(nir_def_block(&alu->def)))
++      return false;
++
++   nir_def *moved = value_at(b, a), *with = value_at(b, other);
++
++   with = alu->op == nir_op_iadd ? nir_iadd(b, with, moved)
++                                 : nir_isub(b, with, moved);
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def_replace(&alu->def,
++                   nir_build_alu2(b, alu->op, nir_mov_scalar(b, x), with));
++   return true;
++}
++
++/* Whether S, a condition, was made from V by operations that the program has
++ * promised to feed neither infinities nor NaNs.
++ */
++static bool
++made_from(nir_scalar s, nir_scalar v, unsigned depth)
++{
++   if (nir_scalar_equal(s, v))
++      return true;
++   if (!depth || !nir_scalar_is_alu(s))
++      return false;
++
++   nir_alu_instr *alu = nir_def_as_alu(s.def);
++
++   if (nir_op_infos[alu->op].output_size || nir_alu_instr_is_inf_preserve(alu) ||
++       nir_alu_instr_is_nan_preserve(alu))
++      return false;
++   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++      if (nir_op_infos[alu->op].input_sizes[i] == 0 &&
++          made_from(nir_scalar_chase_alu_src(s, i), v, depth - 1))
++         return true;
++   }
++   return false;
++}
++
++/* Sums over what lies within some distance:
++ *
++ *    sum = near ? sum + k * v : sum   ->   sum = sum + (near ? k : 0) * v
++ *
++ * One selection then serves all components of v, and the sums do not wait for
++ * selections.  That is the same unless v is not finite, which it cannot be
++ * where the condition was made from it.
++ */
++static bool
++accumulate(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   if (alu->op != nir_op_bcsel || alu->def.bit_size != 32 ||
++       alu->def.num_components != 1)
++      return false;
++
++   nir_scalar root = nir_get_scalar(&alu->def, 0);
++   nir_scalar near = nir_scalar_chase_alu_src(root, 0);
++
++   for (unsigned side = 0; side < 2; side++) {
++      nir_scalar with = nir_scalar_chase_alu_src(root, 1 + side);
++      nir_scalar sum = nir_scalar_chase_alu_src(root, 2 - side);
++
++      if (!nir_scalar_is_alu(with) || !list_is_singular(&with.def->uses))
++         continue;
++
++      nir_alu_instr *add = nir_def_as_alu(with.def);
++      nir_scalar factor[2];
++
++      if (add->def.num_components != 1 || nir_alu_instr_is_exact(add) ||
++          nir_alu_instr_is_signed_zero_preserve(add))
++         continue;
++      if (add->op == nir_op_ffma || add->op == nir_op_fmad) {
++         if (!nir_scalar_equal(nir_scalar_chase_alu_src(with, 2), sum))
++            continue;
++         factor[0] = nir_scalar_chase_alu_src(with, 0);
++         factor[1] = nir_scalar_chase_alu_src(with, 1);
++      } else if (add->op == nir_op_fadd) {
++         bool first = nir_scalar_equal(nir_scalar_chase_alu_src(with, 0), sum);
++         nir_scalar product = nir_scalar_chase_alu_src(with, first);
++
++         if ((!first &&
++              !nir_scalar_equal(nir_scalar_chase_alu_src(with, 1), sum)) ||
++             !nir_scalar_is_alu(product) ||
++             nir_scalar_alu_op(product) != nir_op_fmul ||
++             !list_is_singular(&product.def->uses) ||
++             nir_alu_instr_is_exact(nir_def_as_alu(product.def)))
++            continue;
++         factor[0] = nir_scalar_chase_alu_src(product, 0);
++         factor[1] = nir_scalar_chase_alu_src(product, 1);
++      } else {
++         continue;
++      }
++
++      unsigned v = made_from(near, factor[1], 8);
++
++      if (!v && !made_from(near, factor[0], 8))
++         continue;
++
++      b->cursor = nir_before_instr(&alu->instr);
++
++      nir_def *condition = nir_mov_scalar(b, near);
++      nir_def *k = nir_mov_scalar(b, factor[!v]), *zero = nir_imm_float(b, 0);
++
++      k = side ? nir_bcsel(b, condition, zero, k)
++               : nir_bcsel(b, condition, k, zero);
++
++      nir_def *other = nir_mov_scalar(b, factor[v]);
++      nir_def *before = nir_mov_scalar(b, sum);
++
++      nir_def_replace(&alu->def,
++                      add->op == nir_op_fadd
++                         ? nir_fadd(b, nir_fmul(b, k, other), before)
++                         : nir_build_alu3(b, add->op, k, other, before));
++      return true;
++   }
++   return false;
++}
++
++bool
++ir3_nir_opt_accumulate(nir_shader *shader)
++{
++   return nir_shader_alu_pass(shader, accumulate, nir_metadata_control_flow,
++                              NULL);
++}
++
++bool
++ir3_nir_opt_absorb(nir_shader *shader)
++{
++   nir_foreach_function_impl(impl, shader)
++      nir_metadata_require(impl, nir_metadata_dominance);
++   nir_divergence_analysis(shader);
++   return nir_shader_alu_pass(shader, absorb, nir_metadata_control_flow, NULL);
++}
++
++bool
++ir3_nir_opt_distribute(nir_shader *shader)
++{
++   struct hash_table *uses = _mesa_hash_table_create(NULL, key_hash, key_equal);
++   bool progress;
++
++   nir_foreach_function_impl(impl, shader)
++      nir_index_ssa_defs(impl);
++   nir_divergence_analysis(shader);
++   nir_shader_alu_pass(shader, count, nir_metadata_all, uses);
++   progress = nir_shader_alu_pass(shader, distribute,
++                                  nir_metadata_control_flow, uses);
++   ralloc_free(uses);
++   return progress;
++}
+diff --git a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
+--- a/src/freedreno/ir3/meson.build
++++ b/src/freedreno/ir3/meson.build
+@@ -113,6 +113,7 @@
+   'ir3_nir_lower_tess.c',
+   'ir3_nir_lower_tex_prefetch.c',
+   'ir3_nir_lower_layer_id.c',
++  'ir3_nir_opt_distribute.c',
+   'ir3_nir_opt_preamble.c',
+   'ir3_nir_opt_vectorize_derivatives.c',
+   'ir3_opt_predicates.c',

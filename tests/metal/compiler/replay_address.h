@@ -34,10 +34,14 @@ uint64_t readAddress(nir_src src, const Cell &value, unsigned size) {
     }
     CHECK(src.ssa->num_components == 3 && src.ssa->bit_size == 32);
     const uint32_t slot = value[1].u32;
-    CHECK(!value[0].u32 && slot >= shader::firstWindow && slot < shader::windowSlot(shader::windows));
-    const unsigned window = (slot - shader::firstWindow) / 2;
-    CHECK(shader::windowSlot(window) == slot);
+    CHECK(!value[0].u32 && slot >= shader::firstWindow && slot < shader::byteWindowSlot(shader::byteWindows));
     const uint64_t offset = value[2].u32;
+    if (slot >= shader::firstByteWindow) {
+        const unsigned window = (slot - shader::firstByteWindow) / 2;
+        CHECK(offset + size <= shader::byteWindowBytes);
+        return shader::byteWindowStart(window) + offset;
+    }
+    const unsigned window = (slot - shader::firstWindow) / 2;
     CHECK(offset + size <= shader::windowBytes);
     return shader::windowStart(window) + offset;
 }

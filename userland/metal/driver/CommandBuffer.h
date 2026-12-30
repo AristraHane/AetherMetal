@@ -2,6 +2,7 @@
 #pragma once
 #import "Barriers.h"
 #import "Queue.h"
+#import "Shelf.h"
 #import "Upkeep.h"
 
 #include <pthread.h>
@@ -22,6 +23,7 @@ struct Segment {
     AdrenoDevice *__unsafe_unretained _device;
     Hazards _hazards;
     Upkeep _upkeep;
+    Shelf _shelf;
     std::vector<Segment> _segments;
     std::vector<std::pair<AdrenoFence *, Units>> _updatedFences;            // and the units that did
     std::vector<AdrenoResidencySet *> _residencySets;
@@ -33,6 +35,7 @@ struct Segment {
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained;
 
 - (VkCommandBuffer)commands;                           // to record in, outside any render pass
+- (VkCommandBuffer)commandsForKernels;                 // the same, for who tells the shelf of all that comes
 - (void)fail:(NSString *)reason;                       // may be called on any thread
 - (void)failWithoutMemoryFor:(NSString *)what;         // the same
 - (void)failWith:(NSError *)error;                     // the same

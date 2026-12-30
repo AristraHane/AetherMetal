@@ -3,6 +3,7 @@
 #include "fixed_path.h"
 #include <llvm/ADT/ScopeExit.h>
 #include "builtins.h"
+#include "tiles.h"
 
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
@@ -569,6 +570,9 @@ Value Translator::instruction(const llvm::Instruction &i) {
         if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
         unsigned flags = access(l.getPointerOperand(), layout.getTypeStoreSize(t));
         uint64_t alignment = l.getAlign().value();
+        // Apple's GPUs read a vector lane by lane, wherever the lanes are whole. Their own matrix kernels count on it: rows of an odd number
+        // of halves are read four at a time.
+        if (l.getPointerAddressSpace() == Device && t->isVectorTy() && t->getScalarSizeInBits() == 16) alignment = std::min<uint64_t>(alignment, 2);
         if ((entry.stage == shader::Stage::Fragment || entry.stage == shader::Stage::Compute) &&
             l.getFunction() == entry.function &&
             l.getPointerAddressSpace() == Constant && !(flags & ACCESS_CAN_SPECULATE)) {
@@ -577,6 +581,8 @@ Value Translator::instruction(const llvm::Instruction &i) {
                 flags |= ACCESS_CAN_SPECULATE | ACCESS_IN_BOUNDS;
             }
         }
+        if (auto *tile = l.getMetadata("tile"))
+            flags |= unsigned(llvm::mdconst::extract<llvm::ConstantInt>(tile->getOperand(0))->getZExtValue()) << tileAccessShift;
         return load(deref(l.getPointerOperand(), t, alignment), t, flags | (l.isVolatile() ? ACCESS_VOLATILE : 0));
     }
     case I::Store: {

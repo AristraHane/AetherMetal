@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 O=$(mktemp -d)
 trap 'rm -rf "$O"' EXIT
 FLAGS="-std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all"
-for t in hazards retirement notifications pipeline_variants; do
+for t in hazards retirement notifications pipeline_variants purge_delay; do
   c++ $FLAGS tests/metal/$t.cpp -o "$O/$t"
   "$O/$t"
   echo "ok $t"

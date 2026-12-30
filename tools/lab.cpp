@@ -3,6 +3,7 @@
 // The shader compiler of the driver on the Mac, over whole .metallib files: what does not compile, or the machine code of what does.
 //
 //   lab [-n REGEX] [-j JOBS] [-s SAMPLES] [-v] FILE.metallib...      one line for each refusal; -v also the size of each function
+//   lab [-t W,H,D] ...     kernels for threadgroups of that size, as the driver compiles them anew once it knows it
 //   lab [-m] [-f FRAGMENT] ...        for mesh functions: an object function launches them; the fragment function of the same file they feed
 //   IR3_SHADER_DEBUG=fs MESA_LOG_LEVEL=debug MESA_LOG=file lab -n '^fs_tex$' FILE      Turnip's listing of the machine code
 //
@@ -22,6 +23,7 @@
 constexpr int linked = 100;
 struct Function { std::string file, name; int type; std::vector<uint8_t> code; };
 static bool launched;
+static unsigned threads[3];
 static std::string fragment;
 static std::vector<Function> everything;
 
@@ -84,6 +86,7 @@ static std::string compile(const Function &f, unsigned samples, bool &good) {
     key.stage = isMesh ? shader::Stage::Mesh : isObject ? shader::Stage::Object : shader::Stage(f.type);
     key.samples = uint8_t(samples);
     key.amplification = 1;
+    if (f.type == 2) for (int i = 0; i < 3; ++i) key.threads[i] = uint16_t(threads[i]);
     static constexpr std::string_view ofTiles = "implicit_imageblock";       // no compute function has one, and only its calls tell
     key.tile = f.type == 2 && std::string_view(reinterpret_cast<const char *>(f.code.data()), f.code.size()).find(ofTiles) != std::string_view::npos;
     key.meshed = isMesh && launched;
@@ -109,8 +112,8 @@ int main(int argc, char **argv) {
     unsigned jobs = 6, samples = 1;
     bool all = false;
     int c;
-    while ((c = getopt(argc, argv, "n:j:s:f:mv")) != -1)
-        if (c == 'n') name = optarg; else if (c == 'j') jobs = unsigned(atoi(optarg)); else if (c == 's') samples = unsigned(atoi(optarg)); else if (c == 'v') all = true; else if (c == 'm') launched = true; else if (c == 'f') fragment = optarg; else return 2;
+    while ((c = getopt(argc, argv, "n:j:s:f:t:mv")) != -1)
+        if (c == 'n') name = optarg; else if (c == 'j') jobs = unsigned(atoi(optarg)); else if (c == 's') samples = unsigned(atoi(optarg)); else if (c == 'v') all = true; else if (c == 'm') launched = true; else if (c == 'f') fragment = optarg; else if (c == 't') sscanf(optarg, "%u,%u,%u", threads, threads + 1, threads + 2); else return 2;
     std::vector<Function> functions;
     for (int i = optind; i < argc; ++i) open(argv[i], functions);
     if (!fragment.empty()) everything = functions;

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 
 namespace compiler {
 
@@ -56,16 +57,23 @@ bool isPushed(nir_def *address) {
     return pushed && pushed->intrinsic == nir_intrinsic_load_push_constant;
 }
 
+constexpr unsigned mostUnasked = 2, mostWork = 16;      // reads of one side of a branch, and what is computed there
+
 // The most of a shader's constants that arrays may take. The others are for what is computed ahead, and for other stages.
 constexpr uint32_t mostTables = 336 * 16, mostTablesElsewhere = 96 * 16;
 
-// The same way from START as PLACE is from ROOT.
-nir_deref_instr *rebuilt(nir_builder *b, nir_deref_instr *place, nir_deref_instr *root, nir_def *start, nir_variable_mode mode) {
+// The same way from START as PLACE is from ROOT. With ASKED only threads for which that is true go anywhere but to the first element.
+nir_deref_instr *rebuilt(nir_builder *b, nir_deref_instr *place, nir_deref_instr *root, nir_def *start, nir_variable_mode mode, nir_def *asked = nullptr) {
     std::vector<nir_deref_instr *> path;
     for (auto *step = place; step != root; step = nir_deref_instr_parent(step)) path.push_back(step);
     auto *moved = nir_build_deref_cast_with_alignment(b, start, mode, root->type, root->cast.ptr_stride, root->cast.align_mul, root->cast.align_offset);
     for (auto step = path.rbegin(); step != path.rend(); ++step)
-        moved = (*step)->deref_type != nir_deref_type_cast ? nir_build_deref_follower(b, moved, *step) :
+        if (const bool pointer = (*step)->deref_type == nir_deref_type_ptr_as_array; asked && (pointer || (*step)->deref_type == nir_deref_type_array) &&
+            !(nir_src_is_const((*step)->arr.index) && (!pointer || nir_src_as_int((*step)->arr.index) == 0))) {
+            nir_def *index = nir_u2uN(b, (*step)->arr.index.ssa, moved->def.bit_size);
+            index = nir_bcsel(b, asked, index, nir_imm_intN_t(b, 0, index->bit_size));
+            moved = pointer ? nir_build_deref_ptr_as_array(b, moved, index) : nir_build_deref_array(b, moved, index);
+        } else moved = (*step)->deref_type != nir_deref_type_cast ? nir_build_deref_follower(b, moved, *step) :
                 nir_build_deref_cast_with_alignment(b, &moved->def, mode, (*step)->type, (*step)->cast.ptr_stride, (*step)->cast.align_mul, (*step)->cast.align_offset);
     return moved;
 }
@@ -148,6 +156,34 @@ bool sameAddress(nir_deref_instr *a, nir_deref_instr *b, nir_deref_instr *rootA,
     }
 }
 
+// Whether PLACE is for every thread that does not ASK for it one that KNOWN has: a loop over all but the thread's own element leaves
+// out an index that equals the one of KNOWN. ASKED is what the branch wants to be true, or false without THEN.
+bool leavesOut(nir_def *asked, bool then, nir_deref_instr *place, nir_deref_instr *root, nir_deref_instr *known, nir_deref_instr *knownRoot) {
+    nir_scalar choice = nir_scalar_resolved(asked, 0);
+    while (nir_scalar_is_alu(choice) && nir_scalar_alu_op(choice) == nir_op_inot) choice = nir_scalar_chase_alu_src(choice, 0), then = !then;
+    if (!nir_scalar_is_alu(choice) || nir_scalar_alu_op(choice) != (then ? nir_op_ine : nir_op_ieq)) return false;
+    const nir_scalar same[] = {nir_scalar_chase_alu_src(choice, 0), nir_scalar_chase_alu_src(choice, 1)};
+    auto equal = [&](nir_def *a, nir_def *b) {
+        nir_scalar x = nir_scalar_resolved(a, 0), y = nir_scalar_resolved(b, 0);
+        if (nir_scalar_equal(x, y)) return true;
+        auto widened = [](nir_scalar n) { return nir_scalar_is_alu(n) && (nir_scalar_alu_op(n) == nir_op_u2u64 || nir_scalar_alu_op(n) == nir_op_i2i64); };
+        if (widened(x) && widened(y) && nir_scalar_alu_op(x) == nir_scalar_alu_op(y)) x = nir_scalar_chase_alu_src(x, 0), y = nir_scalar_chase_alu_src(y, 0);
+        return nir_scalar_equal(x, y) || (nir_scalar_equal(x, same[0]) && nir_scalar_equal(y, same[1])) || (nir_scalar_equal(x, same[1]) && nir_scalar_equal(y, same[0]));
+    };
+    for (;; place = nir_deref_instr_parent(place), known = nir_deref_instr_parent(known)) {
+        if (place == root || known == knownRoot) return place == root && known == knownRoot && place->parent.ssa == known->parent.ssa;
+        if (place->deref_type != known->deref_type) return false;
+        switch (place->deref_type) {
+        case nir_deref_type_cast: if (place->type != known->type) return false; break;
+        case nir_deref_type_struct: if (stepBytes(place) != stepBytes(known)) return false; break;
+        case nir_deref_type_array: case nir_deref_type_ptr_as_array:
+            if (nir_deref_instr_array_stride(place) != nir_deref_instr_array_stride(known) || !equal(place->arr.index.ssa, known->arr.index.ssa)) return false;
+            break;
+        default: return false;
+        }
+    }
+}
+
 // Behind everything that the address TABLE is computed from.
 nir_cursor behind(nir_deref_instr *table, nir_deref_instr *root) {
     nir_instr *last = nir_def_instr(root->parent.ssa);
@@ -196,9 +232,56 @@ struct Read {
 
 }  // namespace
 
+// The address that a buffer of the record has, or that of the record if the application left the buffer out, whose address is 0 then.
+static nir_def *standFor(nir_def *address) {
+    nir_builder at = nir_builder_at(nir_after_instr(nir_def_instr(address)));
+    auto *words = asOperation(address);
+    auto *record = asOperation(nir_deref_instr_parent(nir_src_as_deref(asIntrinsic(words->src[0].src.ssa)->src[0]))->parent.ssa);
+    nir_def *own = nir_mov_alu(&at, words->src[0], 2), *other = nir_mov_alu(&at, record->src[0], 2);
+    return nir_pack_64_2x32(&at, nir_bcsel(&at, nir_ieq_imm(&at, nir_ior(&at, nir_channel(&at, own, 0), nir_channel(&at, own, 1)), 0), other, own));
+}
+
+// What a thread of a kernel reads and writes in its buffers, see CompiledStage::sweptBytes. BUFFER says whether an address is one's.
+template <typename Known> static uint32_t sweptBytes(nir_function_impl *impl, Known buffer) {
+    constexpr unsigned mostInstructions = 1000;
+    uint32_t bytes = 0;
+    unsigned instructions = 0;
+    foreach_list_typed(nir_cf_node, node, node, &impl->body) if (node->type == nir_cf_node_loop) return 0;
+    nir_foreach_block(block, impl) {
+        for (auto *parent = block->cf_node.parent; parent; parent = parent->parent) if (parent->type == nir_cf_node_loop) return 0;
+        nir_foreach_instr(i, block) {
+            if (++instructions > mostInstructions || i->type == nir_instr_type_call || i->type == nir_instr_type_tex) return 0;
+            if (nir_def *def = nir_instr_def(i); def && def->bit_size == 64 && buffer(def))                // nor may the address get out
+                nir_foreach_use(use, def) if (nir_src_use_instr(use)->type != nir_instr_type_deref) return 0;
+            if (i->type != nir_instr_type_intrinsic) continue;
+            auto *use = nir_instr_as_intrinsic(i);
+            const auto &info = nir_intrinsic_infos[use->intrinsic];
+            const bool load = use->intrinsic == nir_intrinsic_load_deref, store = use->intrinsic == nir_intrinsic_store_deref;
+            if (load || store) {
+                auto *place = nir_src_as_deref(use->src[0]);
+                if (!nir_deref_mode_may_be(place, nir_var_mem_global)) continue;
+                auto *root = rootOf(place);
+                if (!root || root->parent.ssa->bit_size != 64) return 0;
+                if (load && isPushed(root->parent.ssa)) continue;                  // the record itself
+                if (!buffer(root->parent.ssa)) return 0;
+                const nir_def *value = load ? &use->def : use->src[1].ssa;
+                bytes += value->num_components * value->bit_size / 8;
+            } else if (!(info.flags & NIR_INTRINSIC_CAN_ELIMINATE) && use->intrinsic != nir_intrinsic_barrier) return 0;
+            else if (info.num_srcs && nir_src_is_deref(use->src[0])) return 0;
+        }
+    }
+    return bytes;
+}
+
 // Reads of a parameter in constant memory, marked as such by access(), may run ahead of the shader, and so where the function would not have
 // come to them. A buffer that the application left out has the address 0. The argument record stands in for it then.
 void Translator::readParametersAhead() {
+    if (entry.stage == shader::Stage::Compute && !key.tile) stage.sweptBytes = sweptBytes(impl, [&](nir_def *address) {
+        const auto word = recordWord(address);
+        for (uint32_t left = word ? stage.arguments.buffers : 0; left; left &= left - 1)
+            if (stage.arguments.bufferOffset(unsigned(std::countr_zero(left))) == 4 * *word) return true;
+        return false;
+    });
     std::map<nir_def *, nir_def *> stands;
     std::vector<std::pair<nir_intrinsic_instr *, nir_deref_instr *>> reads;
     nir_foreach_block(block, impl) nir_foreach_instr(i, block) {
@@ -218,13 +301,7 @@ void Translator::readParametersAhead() {
     }
     for (auto [load, root] : reads) {
         nir_def *address = root->parent.ssa, *&stand = stands[address];
-        if (!stand) {
-            nir_builder at = nir_builder_at(nir_after_instr(nir_def_instr(address)));
-            auto *words = asOperation(address);
-            auto *record = asOperation(nir_deref_instr_parent(nir_src_as_deref(asIntrinsic(words->src[0].src.ssa)->src[0]))->parent.ssa);
-            nir_def *own = nir_mov_alu(&at, words->src[0], 2), *other = nir_mov_alu(&at, record->src[0], 2);
-            stand = nir_pack_64_2x32(&at, nir_bcsel(&at, nir_ieq_imm(&at, nir_ior(&at, nir_channel(&at, own, 0), nir_channel(&at, own, 1)), 0), other, own));
-        }
+        if (!stand) stand = standFor(address);
         nir_builder at = nir_builder_at(nir_before_instr(&load->instr));
         nir_src_rewrite(&load->src[0], &rebuilt(&at, nir_src_as_deref(load->src[0]), root, stand, nir_var_mem_global)->def);
     }
@@ -434,14 +511,68 @@ void Translator::readThroughDescriptors() {
         nir_def *&start = starts[{address, bits}];
         if (start) return start;
         nir_builder at = nir_builder_at(nir_after_instr(nir_def_instr(address)));
-        // The window that begins at least 1 << windowShift ahead of it, where there is one: an index may be negative.
-        nir_def *window = nir_u2u32(&at, nir_ushr_imm(&at, address, shader::windowShift));
-        window = nir_umin_imm(&at, nir_usub_sat(&at, window, nir_imm_int(&at, 1)), shader::windows - 1);
-        nir_def *bytes = nir_iadd_imm(&at, nir_isub(&at, nir_unpack_64_2x32_split_x(&at, address), nir_ishl_imm(&at, window, shader::windowShift)), -int64_t(shader::windowStart(0)));
+        // The window that begins at least as far ahead of it as they are apart, where there is one: an index may be negative.
+        const bool single = bits == 8;
+        const uint32_t apart = single ? shader::byteWindowShift : shader::windowShift, last = (single ? shader::byteWindows : shader::windows) - 1;
+        const uint32_t first = single ? shader::firstByteWindow : shader::firstWindow;
+        nir_def *window = nir_u2u32(&at, nir_ushr_imm(&at, address, apart));
+        window = nir_umin_imm(&at, nir_usub_sat(&at, window, nir_imm_int(&at, 1)), last);
+        nir_def *bytes = nir_iadd_imm(&at, nir_isub(&at, nir_unpack_64_2x32_split_x(&at, address), nir_ishl_imm(&at, window, apart)), -int64_t(shader::windowStart(0)));
+        static_assert(shader::windowStart(0) == shader::byteWindowStart(0));
         const unsigned shift = unsigned(std::countr_zero(bits / 8));
         if (shift) bytes = nir_ishl_imm(&at, nir_ushr_imm(&at, bytes, shift), shift);
-        return start = nir_vec3(&at, nir_imm_int(&at, 0), nir_iadd_imm(&at, nir_ishl_imm(&at, window, 1), shader::firstWindow), bytes);
+        return start = nir_vec3(&at, nir_imm_int(&at, 0), nir_iadd_imm(&at, nir_ishl_imm(&at, window, 1), first), bytes);
     };
+    // A choice of a read or two costs more in branches than the reads do. They move ahead of the branch, with all else on their side of it. The
+    // threads that did not ask for one read the first element of the same buffer instead, which there is.
+    std::map<nir_instr *, Read *> unasked;
+    if (entry.stage == shader::Stage::Compute) {
+        std::map<nir_instr *, Read *> known;
+        for (Read &read : reads) if (recordWord(read.root->parent.ssa)) known[&read.load->instr] = &read;
+        for (bool again = !known.empty(); again;) {
+            // The branches that are a choice between values, and all that moving a read left of its own. Then an outer one may be the next.
+            const nir_opt_peephole_select_options choices = {.limit = mostWork, .indirect_load_ok = true, .expensive_alu_ok = true};
+            NIR_PASS(_, shader, nir_opt_peephole_select, &choices);
+            again = false;
+            nir_metadata_require(impl, nir_metadata_dominance);
+            nir_foreach_block(block, impl) {
+                auto *parent = block->cf_node.parent;
+                if (parent->type != nir_cf_node_if) continue;
+                auto *branch = nir_cf_node_as_if(parent);
+                const bool then = nir_if_first_then_block(branch) == block;
+                if (block != (then ? nir_if_last_then_block(branch) : nir_if_last_else_block(branch)) ||
+                    (!then && block != nir_if_first_else_block(branch))) continue;
+                std::vector<Read *> here;
+                unsigned work = 0;
+                bool possible = true;
+                nir_foreach_instr(i, block)
+                    if (auto one = known.find(i); one != known.end()) here.push_back(one->second);
+                    else possible &= nir_instr_can_speculate(i), work += i->type == nir_instr_type_alu;
+                if (!possible || here.empty() || here.size() > mostUnasked || work > mostWork) continue;
+                auto *before = nir_cf_node_as_block(nir_cf_node_prev(parent));
+                std::set<Read *> safe;                 // the threads that do not ask for it have read that element already
+                for (Read *read : here) for (Read &other : reads)
+                    if (std::ranges::find(here, &other) == here.end() && other.bits == read->bits && nir_block_dominates(other.load->instr.block, before) &&
+                        other.load->def.num_components * other.load->def.bit_size >= read->load->def.num_components * read->load->def.bit_size &&
+                        leavesOut(branch->condition.ssa, then, nir_src_as_deref(read->load->src[0]), read->root, nir_src_as_deref(other.load->src[0]), other.root))
+                        safe.insert(read);
+                nir_foreach_instr_safe(i, block) nir_instr_move(nir_after_block(before), i);
+                nir_builder at = nir_builder_at(nir_after_block(before));
+                for (Read *read : here) {
+                    if (safe.contains(read)) continue;
+                    at.cursor = nir_before_instr(&read->load->instr);
+                    nir_def *asked = then ? branch->condition.ssa : nir_inot(&at, branch->condition.ssa);
+                    auto *place = rebuilt(&at, nir_src_as_deref(read->load->src[0]), read->root, read->root->parent.ssa, nir_var_mem_global, asked);
+                    nir_src_rewrite(&read->load->src[0], &place->def);
+                    read->root = rootOf(place);
+                    unasked[&read->load->instr] = read;
+                }
+                again = true;
+            }
+            nir_progress(again, impl, nir_metadata_none);
+        }
+    }
+    std::map<nir_def *, nir_def *> stands;
     for (const Read &read : reads) {
         if (read.guessed && written) {
             stage.assumes |= shader::BuffersApart;
@@ -449,7 +580,12 @@ void Translator::readThroughDescriptors() {
             stage.writesApart = written;
         }
         auto *place = nir_src_as_deref(read.load->src[0]);
-        nir_def *start = startOf(read.root->parent.ssa, read.bits);
+        nir_def *address = read.root->parent.ssa;
+        if (unasked.contains(&read.load->instr)) {
+            auto &stand = stands[address];
+            address = stand = stand ? stand : standFor(address);
+        }
+        nir_def *start = startOf(address, read.bits);
         nir_builder at = nir_builder_at(nir_before_instr(&read.load->instr));
         auto *moved = rebuilt(&at, place, read.root, start, nir_var_mem_ssbo);
         const auto access = gl_access_qualifier(nir_intrinsic_access(read.load) | fixedAccess);
@@ -464,9 +600,76 @@ void Translator::readThroughDescriptors() {
     }
     // A descriptor spans an address window, not one buffer. A short
     // conditional does not imply that an inactive lane has a valid
-    // address. Preserve only the speculation rights of the original load.
+    // address. All other reads keep the speculation rights that they had.
     nir_progress(true, impl, nir_metadata_control_flow);
     NIR_PASS(_, shader, nir_opt_dce);
+}
+
+// Turnip adds the byte offset of a deref to its base as an unsigned number of 32 bits. An index below zero, which is legal where the
+// application bound the buffer with an offset, would lead 4 GB too far. The way to such a place starts 2 GB ahead of the buffer instead, and
+// its index is that much higher: the sum in 32 bits stays positive, and the address is exact. Reads through descriptors need none of this,
+// their offsets start in the middle of a window.
+void Translator::keepSigns() {
+    auto positive = [](auto &self, nir_def *n, unsigned depth) -> bool {
+        auto *from = nir_def_instr(n);
+        if (from->type == nir_instr_type_load_const) return nir_const_value_as_int(nir_instr_as_load_const(from)->value[0], n->bit_size) >= 0;
+        auto *sum = asOperation(n);
+        if (!sum) return false;
+        if (sum->op == nir_op_u2u64) return sum->src[0].src.ssa->bit_size <= 32;
+        auto source = [&](unsigned i) { return self(self, sum->src[i].src.ssa, depth + 1); };
+        return sum->op == nir_op_iadd && depth < 4 && n->num_components == 1 && source(0) && source(1);
+    };
+    std::vector<nir_deref_instr *> places;
+    nir_foreach_block(block, impl) nir_foreach_instr(i, block) {
+        if (i->type != nir_instr_type_deref) continue;
+        auto *place = nir_instr_as_deref(i);
+        if (!nir_deref_mode_is(place, nir_var_mem_global)) continue;
+        bool used = false;                             // other than on the way to another place
+        nir_foreach_use(use, &place->def) used |= nir_src_use_instr(use)->type != nir_instr_type_deref;
+        if (used) places.push_back(place);
+    }
+    std::map<std::pair<nir_def *, uint32_t>, nir_def *> starts;
+    bool progress = false;
+    for (auto *place : places) {
+        auto *root = rootOf(place);
+        if (!root || root == place || root->parent.ssa->bit_size != 64) continue;
+        std::vector<nir_deref_instr *> path;
+        nir_deref_instr *behind = nullptr;             // the first step with such an index
+        for (auto *step = place; step != root; step = nir_deref_instr_parent(step)) {
+            path.push_back(step);
+            const bool counted = step->deref_type == nir_deref_type_array || step->deref_type == nir_deref_type_ptr_as_array;
+            if (counted && nir_deref_instr_array_stride(step) && !positive(positive, step->arr.index.ssa, 0)) behind = step;
+        }
+        if (!behind) continue;
+        // A whole number of elements and, unless they are huge, of pages: what is known of the alignment holds.
+        const uint32_t stride = nir_deref_instr_array_stride(behind);
+        uint32_t whole = 4096;
+        while (whole > 1 && uint64_t(whole) * stride > 1u << 31) whole /= 2;
+        const uint32_t count = std::max(1u, (1u << 31) / (whole * stride)) * whole;
+        nir_def *&start = starts[{root->parent.ssa, count * stride}];
+        if (!start) {
+            nir_def *address = root->parent.ssa;
+            nir_builder at = nir_builder_at(nir_def_instr(address)->type == nir_instr_type_phi ? nir_after_phis(nir_def_instr(address)->block)
+                                                                                                : nir_after_instr(nir_def_instr(address)));
+            start = nir_iadd_imm(&at, address, -int64_t(uint64_t(count) * stride));
+        }
+        nir_builder at = nir_builder_at(nir_before_instr(&place->instr));
+        auto *moved = nir_build_deref_cast_with_alignment(&at, start, place->modes, root->type, root->cast.ptr_stride, root->cast.align_mul, root->cast.align_offset);
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            auto *step = *it;
+            if (step == behind) {
+                nir_def *index = nir_u2u64(&at, nir_iadd_imm(&at, nir_u2u32(&at, step->arr.index.ssa), count));
+                moved = step->deref_type == nir_deref_type_array ? nir_build_deref_array(&at, moved, index) : nir_build_deref_ptr_as_array(&at, moved, index);
+            } else if (step->deref_type == nir_deref_type_cast)
+                moved = nir_build_deref_cast_with_alignment(&at, &moved->def, place->modes, step->type, step->cast.ptr_stride, step->cast.align_mul, step->cast.align_offset);
+            else moved = nir_build_deref_follower(&at, moved, step);
+        }
+        nir_foreach_use_safe(use, &place->def)
+            if (nir_src_use_instr(use)->type != nir_instr_type_deref) nir_src_rewrite(use, &moved->def);
+        progress = true;
+    }
+    nir_progress(progress, impl, nir_metadata_control_flow);
+    if (progress) NIR_PASS(_, shader, nir_opt_dce);
 }
 
 }  // namespace compiler
